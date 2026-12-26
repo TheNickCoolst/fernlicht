@@ -1,0 +1,646 @@
+//! The network side of a client: connect to a host, receive, send input.
+
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::Receiver;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use crate::fine;
+use crate::line::Line;
+use crate::outbox::{self, Outbox};
+use crate::pointer::{Pointer, Pointers};
+use crate::route;
+use crate::sound::Sound;
+use sr_core::{Codec, Error, InputEvent, Resolution, Result};
+use sr_proto::control::{ControlMessage, StreamConfig, POINTER_APART, STOP_TAKEN_OVER};
+use sr_transport::{
+    SrFecDecoder, Stages, Transport, TransportConfig, TransportEvent, Waker, Way, Ways,
+};
+
+/// How long to wait for the host before giving up.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
+/// Silence after which a running session counts as lost. The host answers
+/// pings even while the picture stands still.
+const LOST_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// Where the received stream goes.
+pub trait Media {
+    /// The stream's format: before the first frame, and again whenever the host
+    /// goes on with another one.
+    fn start(&mut self, codec: Codec) -> Result<()>;
+    /// Decode one frame. Returns the size of the picture that came out; a
+    /// decoder may well return it later than the frame. With
+    /// [`Error::Unsupported`], this side cannot show the format after all, and the
+    /// host is asked for a simpler one.
+    fn video(&mut self, data: &[u8], pts_us: u64, keyframe: bool) -> Result<Option<Resolution>>;
+    /// What plays the sound.
+    fn sound(&mut self) -> Option<&mut Sound> {
+        None
+    }
+    /// How to draw the host's mouse pointer from now on, see
+    /// [`Quality::own_pointer`]. `None` while it is in the picture.
+    fn pointer(&mut self, _pointer: Option<Pointer>) {}
+}
+
+/// The picture the user would like. Zero leaves the choice to the host.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Quality {
+    /// Box the picture has to fit in, in pixels.
+    pub width: u16,
+    pub height: u16,
+    pub fps: u8,
+    /// Zero uses a per-frame budget on fast links and host tuning elsewhere.
+    pub bitrate_kbps: u32,
+    /// Take little data on any way.
+    pub sparing: bool,
+    /// This side draws the mouse pointer, so that it follows the mouse at once. The
+    /// host leaves it out of the picture, if it knows how to.
+    pub own_pointer: bool,
+}
+
+/// How a running session is doing, measured over the last second.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Health {
+    pub fps: u32,
+    /// Video as it came in.
+    pub kbps: u32,
+    pub codec: Option<Codec>,
+    /// The format that this side was to show and could not.
+    pub refused: Option<Codec>,
+    pub rtt_us: u64,
+    /// How long nothing at all has come from the host.
+    pub silent: Duration,
+    /// Frames that never arrived, since the session began.
+    pub lost: u64,
+    /// What the host says it sends; `None` from hosts that do not say.
+    pub sent: Option<Quality>,
+    /// The most video the network carries, in kbit/s, while that is less than
+    /// the host would send.
+    pub limit_kbps: Option<u32>,
+    /// The Wi-Fi radio keeps leaving the router's channel, see [`Line::hops`].
+    pub hops: bool,
+    /// The fast-link budget is active without a network limit.
+    pub fine: bool,
+}
+
+#[derive(Default)]
+struct Desk {
+    wish: Quality,
+    /// The best one this side can show.
+    codec: Codec,
+    /// One of the two was changed and the host does not know it yet.
+    changed: bool,
+    health: Health,
+}
+
+/// Reads the state of a running session and changes its quality from any
+/// thread.
+#[derive(Clone)]
+pub struct Remote {
+    desk: Arc<Mutex<Desk>>,
+    waker: Waker,
+}
+
+fn lock(desk: &Mutex<Desk>) -> MutexGuard<'_, Desk> {
+    desk.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Remote {
+    pub fn set_quality(&self, quality: Quality) {
+        {
+            let mut desk = lock(&self.desk);
+            desk.changed |= desk.wish != quality;
+            desk.wish = quality;
+        }
+        self.waker.wake();
+    }
+
+    /// Have the host send `codec` or, if it cannot, an earlier one.
+    pub fn set_codec(&self, codec: Codec) {
+        {
+            let mut desk = lock(&self.desk);
+            desk.changed |= desk.codec != codec;
+            desk.codec = codec;
+            desk.health.refused = None;
+        }
+        self.waker.wake();
+    }
+
+    pub fn health(&self) -> Health {
+        lock(&self.desk).health
+    }
+}
+
+/// Counters for one receive run.
+#[derive(Debug, Default)]
+pub struct Summary {
+    pub frames: u64,
+    pub keyframes: u64,
+    pub decoded: u64,
+    pub decode_errors: u64,
+    /// Frames that could not be shown because one before them was lost.
+    pub skipped: u64,
+    pub lost: u64,
+    pub audio_packets: u64,
+    pub bytes: u64,
+    pub width: u32,
+    pub height: u32,
+    pub rtt_us: u64,
+    /// The host ended the session, not this side.
+    pub ended_by_host: bool,
+    /// It did so because another client has taken over.
+    pub taken_over: bool,
+}
+
+/// A connection to one host.
+pub struct Session {
+    transport: Transport,
+    outbox: Outbox,
+    desk: Arc<Mutex<Desk>>,
+    line: Line,
+    /// Whether the host answered as quickly as over a cable.
+    quick: bool,
+    /// When the way changed last, until it is clear whether that one is quick.
+    moved: Option<Instant>,
+    /// It is not the way any more that it began with.
+    strayed: bool,
+    /// Automatic fast-link rate, if requested.
+    fine: Option<u32>,
+}
+
+/// While a keyframe is needed, it is asked for this often at least.
+const ASK_AGAIN: Duration = Duration::from_millis(200);
+
+/// It takes that long to be sure of a new way.
+const SETTLED: Duration = Duration::from_secs(3);
+
+/// How to go to a host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Knock {
+    /// Wait that long for an answer.
+    pub timeout: Duration,
+    /// If another client is connected, take over from it instead of leaving with
+    /// [`Error::Busy`]. Only a host that has said so knows how to.
+    pub take: bool,
+}
+
+impl Default for Knock {
+    fn default() -> Knock {
+        Knock {
+            timeout: CONNECT_TIMEOUT,
+            take: false,
+        }
+    }
+}
+
+impl Session {
+    /// Open the socket and, with a key, run the encrypted handshake. The host
+    /// sends `codec` or, if it cannot, an earlier one: H.264 above all.
+    pub fn connect(
+        host: SocketAddr,
+        codec: Codec,
+        key: Option<&str>,
+        knock: Knock,
+    ) -> Result<Session> {
+        Session::connect_any(host, &[], codec, key, knock)
+    }
+
+    /// The same for a host that has other addresses as well. They are for later,
+    /// when the first one can no longer be reached.
+    pub fn connect_any(
+        host: SocketAddr,
+        others: &[SocketAddr],
+        codec: Codec,
+        key: Option<&str>,
+        knock: Knock,
+    ) -> Result<Session> {
+        let config = TransportConfig::default();
+        let mut stages = Stages::with_bitrate(20_000);
+        stages.fec_decoder = Box::new(SrFecDecoder);
+        let open = |way| {
+            let ends = [&[host], others].concat();
+            let find = move || ends.iter().flat_map(|&end| route::ways(end)).collect();
+            Ways::open(way, &config, Box::new(find))
+        };
+        let mut quick = false;
+        let ways = if let Some(key) = key {
+            let shake = |way: Way| {
+                let ways = open(way)?;
+                let keys = sr_crypto::client_handshake(&ways, key, knock.take, knock.timeout)?;
+                Ok::<_, Error>((ways, keys))
+            };
+            let way;
+            (way, quick) = route::quickest(host);
+            let special = way.interface.is_some();
+            let tried = shake(way);
+            // Somebody else may have this address there.
+            let again = tried.as_ref().is_err_and(|e| !e.is_busy()) && special;
+            quick &= !again;
+            let (ways, keys) = if again {
+                shake(route::usual(host))
+            } else {
+                tried
+            }?;
+            keys.install(&mut stages);
+            ways
+        } else {
+            open(route::usual(host))?
+        };
+        Ok(Session {
+            transport: Transport::from_ways(ways, config, stages)?,
+            outbox: Outbox::default(),
+            desk: Arc::new(Mutex::new(Desk {
+                codec,
+                // Even without a wish, to learn what the host sends.
+                changed: true,
+                ..Desk::default()
+            })),
+            line: Line::default(),
+            quick,
+            moved: None,
+            strayed: false,
+            fine: None,
+        })
+    }
+
+    /// Access to the session while [`Session::run`] is busy with it.
+    pub fn remote(&self) -> Remote {
+        Remote {
+            desk: Arc::clone(&self.desk),
+            waker: self.waker(),
+        }
+    }
+
+    /// Wakes [`Session::run`] so new input goes out without delay.
+    pub fn waker(&self) -> Waker {
+        self.transport.waker()
+    }
+
+    fn now_us(&self) -> u64 {
+        self.transport.now_us()
+    }
+
+    fn send_control(&mut self, message: &ControlMessage) {
+        let mut buf = [0u8; 64];
+        if let Ok(n) = message.encode(&mut buf) {
+            let now = self.now_us();
+            let _ = self.transport.sender().send_control(now, &buf[..n]);
+        }
+    }
+
+    /// Tell the host about a new wish, if there is one.
+    fn send_wish(&mut self) {
+        let (wish, codec) = {
+            let mut desk = lock(&self.desk);
+            if !std::mem::take(&mut desk.changed) {
+                return;
+            }
+            (desk.wish, desk.codec)
+        };
+        let fine = self.quick && wish.bitrate_kbps == 0 && !wish.sparing;
+        self.fine = fine.then(|| fine::kbps(wish.fps));
+        let bitrate_kbps = self.fine.unwrap_or(wish.bitrate_kbps);
+        log::info!(
+            "asking for {codec}, {bitrate_kbps} kbit/s at {} fps, {wish:?}",
+            wish.fps
+        );
+        self.send_control(&ControlMessage::StreamStart(StreamConfig {
+            codec: codec as u8,
+            width: wish.width,
+            height: wish.height,
+            fps: wish.fps,
+            bitrate_kbps,
+            cursor_mode: if wish.own_pointer { POINTER_APART } else { 0 },
+            audio: true,
+            display_id: 0,
+        }));
+    }
+
+    /// This side cannot show `codec` after all, so it is to be a `simpler` one.
+    fn refuse(&mut self, codec: Codec, simpler: Codec) {
+        let mut desk = lock(&self.desk);
+        desk.health.refused = Some(codec);
+        desk.codec = simpler;
+        desk.changed = true;
+    }
+
+    /// Look at how the packets came in and tell the host what that means.
+    fn watch_line(&mut self) {
+        let mut since = 0;
+        if let Some(m) = self.transport.take_move() {
+            let ms = |us: u64| us as f64 / 1000.0;
+            log::info!(
+                "way to the host: {} instead of {}, round trip {:.1} ms, after {:.0} ms of silence",
+                m.to,
+                m.from,
+                ms(m.rtt_us),
+                ms(m.silent_us)
+            );
+            self.line.new_way(m.rtt_us);
+            since = m.at_us;
+            self.moved = Some(Instant::now());
+            self.strayed = true;
+        }
+        for packet in self
+            .transport
+            .take_feedback()
+            .iter()
+            .filter(|p| p.arrival_us >= since)
+        {
+            self.line.packet(packet);
+        }
+        let most = lock(&self.desk).health.sent.map_or(0, |s| s.bitrate_kbps);
+        let (now, rtt) = (self.transport.now_us(), self.transport.least_rtt_us());
+        // The way that it began with has been tried out. A busy PC may take longer to
+        // answer later on, that does not matter there.
+        let quick = !self.strayed || rtt <= fine::QUICK_US.into();
+        if self.moved.is_some_and(|at| at.elapsed() >= SETTLED) {
+            self.moved = None;
+            if !self.quick && quick {
+                // Somebody has plugged in a cable. That is worth a short break.
+                self.quick = true;
+                lock(&self.desk).changed = true;
+            }
+        }
+        let (speed, before) = (self.line.speed_kbps(now), self.line.ceiling());
+        let ceiling = self
+            .fine
+            .and_then(|asked| fine::ceiling(asked, quick, speed, before));
+        if ceiling != before {
+            log::info!("no more than {ceiling:.0?} kbit/s, pictures come in at {speed:.0?} kbit/s");
+            self.line.keep_below(ceiling);
+        }
+        if let Some(network) = self.line.news(now, rtt, most) {
+            log::debug!("line: {network:?}");
+            {
+                let health = &mut lock(&self.desk).health;
+                health.limit_kbps = self.line.limit();
+                health.hops = self.line.hops();
+            }
+            // Twice, because every moment counts and any packet can get lost. The
+            // host goes by the number.
+            for _ in 0..2 {
+                self.send_control(&ControlMessage::Network(network));
+            }
+        }
+    }
+
+    /// Ask for a keyframe. A host that knows which frame was `lost` can tell
+    /// whether it has already sent one since.
+    fn ask_for_keyframe(&mut self, lost: Option<u32>) {
+        self.send_control(&match lost {
+            Some(frame) => ControlMessage::FrameLost {
+                first_frame: frame,
+                last_frame: frame,
+            },
+            None => ControlMessage::KeyframeRequest { stream_id: 0 },
+        });
+    }
+
+    /// Send the input that the host may not have yet, or a sign of life.
+    fn send_input(&mut self) {
+        let now = self.now_us();
+        let (number, parts) = self.outbox.packet(now);
+        if let Err(e) = self.transport.sender().send_input(now, number, &parts) {
+            log::warn!("input not sent: {e}");
+        }
+        if self.outbox.asks(now) {
+            self.transport.sender().ask(now);
+        }
+    }
+
+    /// Receive until `stop` is set, `duration` passes or the host ends the
+    /// session. Input arriving on `input` is sent to the host; the stream goes
+    /// to `media`.
+    pub fn run(
+        mut self,
+        duration: Option<Duration>,
+        stop: &AtomicBool,
+        input: Option<&Receiver<InputEvent>>,
+        media: &mut dyn Media,
+    ) -> Result<Summary> {
+        let mut codec = None;
+        let mut summary = Summary::default();
+        let start = Instant::now();
+        let mut need_keyframe = true;
+        let mut last_request: Option<Instant> = None;
+        // The last frame that never came, if that is what a keyframe is for.
+        let mut lost = None;
+        let mut pointers = Pointers::default();
+        let mut last_send = Instant::now();
+        // The sound does not wait for the pictures.
+        let heard = Arc::new(AtomicU64::new(0));
+        if let Some(mut listener) = media.sound().map(|sound| sound.listener()) {
+            let heard = Arc::clone(&heard);
+            self.transport.listen(Box::new(move |seq, data| {
+                heard.fetch_add(1, Ordering::Relaxed);
+                listener(seq, data);
+            }));
+        }
+        // Start of the current second, with the counters as they were then.
+        let mut second = (Instant::now(), 0, 0);
+
+        'session: loop {
+            // Not before the answer can be here, nor while it is coming in.
+            let patience = ASK_AGAIN.max(Duration::from_micros(self.transport.rtt_us() * 3 / 2));
+            if need_keyframe
+                && last_request.is_none_or(|t| t.elapsed() >= patience)
+                && self.transport.keyframe_silence() >= ASK_AGAIN
+            {
+                // Also what wakes a host that waits for its first packet.
+                // Give the host one chance to coalesce a loss report. If the
+                // replacement also disappears, even an old host must refresh.
+                self.ask_for_keyframe(lost.take());
+                last_request = Some(Instant::now());
+            }
+            // After that request: a host that is still waiting for a client
+            // takes the first packet as a knock at the door. The wish comes last,
+            // for that is what makes it start.
+            self.watch_line();
+            self.send_wish();
+
+            let elapsed = second.0.elapsed();
+            if elapsed >= Duration::from_secs(1) {
+                let per_second = |n: u64| (n as f64 / elapsed.as_secs_f64()).round() as u32;
+                let mut desk = lock(&self.desk);
+                desk.health.fps = per_second(summary.frames - second.1);
+                desk.health.kbps = per_second((summary.bytes - second.2) / 125);
+                desk.health.rtt_us = self.transport.rtt_us();
+                desk.health.silent = self.transport.silence();
+                desk.health.lost = summary.lost;
+                let all = self.line.ceiling().is_none() && self.line.limit().is_none();
+                desk.health.fine = self.fine.is_some() && all;
+                second = (Instant::now(), summary.frames, summary.bytes);
+                drop(desk);
+                if let Some(sound) = media.sound() {
+                    sound.check();
+                }
+            }
+
+            self.outbox.answered(self.transport.answered_us());
+            let fresh = outbox::batches(input.map(|rx| rx.try_iter()).into_iter().flatten());
+            if !fresh.is_empty() {
+                for events in fresh {
+                    self.outbox.add(events);
+                    self.send_input();
+                }
+                last_send = Instant::now();
+            } else if self.outbox.is_due(self.now_us())
+                || last_send.elapsed() >= Duration::from_secs(1)
+            {
+                self.send_input();
+                last_send = Instant::now();
+            }
+
+            if stop.load(Ordering::Acquire) || duration.is_some_and(|d| start.elapsed() >= d) {
+                break;
+            }
+            let now = self.now_us();
+            let _ = self.transport.sender().poll(now);
+
+            // Woken by the receive thread or new input; the timeout only paces
+            // the keepalive.
+            let wait = if self.outbox.waits() { 15 } else { 50 };
+            for event in self.transport.wait_events(Duration::from_millis(wait)) {
+                match event {
+                    TransportEvent::VideoFrame(frame) => {
+                        summary.frames += 1;
+                        summary.keyframes += u64::from(frame.keyframe);
+                        summary.bytes += frame.data.len() as u64;
+                        // Without its predecessor a frame only shows garbage.
+                        if need_keyframe && !frame.keyframe {
+                            summary.skipped += 1;
+                            continue;
+                        }
+                        let before = codec;
+                        if frame.keyframe {
+                            codec = Some(Codec::of_keyframe(&frame.data).unwrap_or_default());
+                        }
+                        // It takes the host a moment to go on with another one.
+                        if codec.is_some() && codec == lock(&self.desk).health.refused {
+                            summary.skipped += 1;
+                            continue;
+                        }
+                        let mut shown = Ok(None);
+                        if let Some(now) = codec.filter(|_| codec != before) {
+                            log::info!("video: {now}");
+                            lock(&self.desk).health.codec = codec;
+                            shown = match media.start(now) {
+                                Err(e) if now.simpler().is_none() || !e.is_unsupported() => {
+                                    return Err(e)
+                                }
+                                started => started.map(|()| None),
+                            };
+                        }
+                        if shown.is_ok() {
+                            shown = media.video(&frame.data, frame.pts_us, frame.keyframe);
+                        }
+                        if let (Err(e), Some(codec)) = (&shown, codec) {
+                            if let Some(simpler) = codec.simpler().filter(|_| e.is_unsupported()) {
+                                log::warn!("{codec} does not work here, {simpler} instead: {e}");
+                                self.refuse(codec, simpler);
+                                need_keyframe = false;
+                                lost = None;
+                                continue;
+                            }
+                        }
+                        match shown {
+                            Ok(picture) => {
+                                need_keyframe = false;
+                                lost = None;
+                                if let Some(size) = picture {
+                                    summary.decoded += 1;
+                                    summary.width = size.width;
+                                    summary.height = size.height;
+                                }
+                            }
+                            Err(e) => {
+                                if summary.decode_errors == 0 {
+                                    log::warn!("decode: {e}");
+                                }
+                                summary.decode_errors += 1;
+                                need_keyframe = true;
+                                lost = None;
+                            }
+                        }
+                    }
+                    TransportEvent::FrameLost(frame) => {
+                        summary.lost += 1;
+                        need_keyframe = true;
+                        lost = Some(frame.frame_id);
+                    }
+                    TransportEvent::Control(data) => {
+                        let new_pointer = match ControlMessage::decode(&data) {
+                            Ok(
+                                ControlMessage::StreamStop { reason }
+                                | ControlMessage::Goodbye { reason },
+                            ) => {
+                                summary.taken_over = reason == STOP_TAKEN_OVER;
+                                let why = if summary.taken_over {
+                                    ": taken over"
+                                } else {
+                                    ""
+                                };
+                                log::info!("host ended the session{why}");
+                                summary.ended_by_host = true;
+                                break 'session;
+                            }
+                            Ok(ControlMessage::StreamStart(c)) => {
+                                let sent = Quality {
+                                    width: c.width,
+                                    height: c.height,
+                                    fps: c.fps,
+                                    bitrate_kbps: c.bitrate_kbps,
+                                    own_pointer: c.cursor_mode == POINTER_APART,
+                                    ..Quality::default()
+                                };
+                                let before = lock(&self.desk).health.sent.replace(sent);
+                                pointers.set_apart(sent.own_pointer);
+                                // The host says it more than once.
+                                let new = before != Some(sent);
+                                if new {
+                                    log::info!("host sends {sent:?}");
+                                }
+                                new
+                            }
+                            Ok(ControlMessage::Pointer(pointer)) => pointers.changed(pointer),
+                            Ok(ControlMessage::PointerShape(part)) => pointers.shape(part),
+                            _ => false,
+                        };
+                        if let Some(look) = pointers.look().filter(|_| new_pointer) {
+                            media.pointer(look);
+                        }
+                    }
+                    TransportEvent::PeerClosed => {
+                        return Err(Error::closed("the host ended without a goodbye"));
+                    }
+                    _ => {}
+                }
+            }
+            let silence = self.transport.silence();
+            if silence >= CONNECT_TIMEOUT && silence >= start.elapsed() {
+                return Err(Error::Timeout);
+            }
+            if silence >= LOST_TIMEOUT {
+                return Err(Error::closed("no more packets from the host"));
+            }
+        }
+
+        summary.audio_packets = heard.load(Ordering::Relaxed);
+        summary.rtt_us = self.transport.stats().rtt_us;
+        self.close();
+        Ok(summary)
+    }
+
+    /// End the session and tell the host, which would otherwise wait for a
+    /// while before it accepts the next client.
+    pub fn close(mut self) {
+        // Nobody waits for an answer any more, so repeat it in case one is lost.
+        for _ in 0..3 {
+            self.send_control(&ControlMessage::StreamStop { reason: 0 });
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        self.transport.shutdown();
+    }
+}

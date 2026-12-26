@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.superremote.srhost</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/bin/srhost</string>
+        <string>--config</string>
+        <string>/Users/CHANGEME/Library/Application Support/superremote/srhost.conf</string>
+    </array>
+
+    <!-- Start with the user session and restart if it exits unexpectedly. -->
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
+
+    <key>ProcessType</key>
+    <string>Interactive</string>
+    <key>LowPriorityIO</key>
+    <true/>
+    <key>Nice</key>
+    <integer>0</integer>
+
+    <key>StandardOutPath</key>
+    <string>/Users/CHANGEME/Library/Logs/srhost.out.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Users/CHANGEME/Library/Logs/srhost.err.log</string>
+
+    <!--
+      ScreenCaptureKit and input injection need the user's session; run as a
+      LaunchAgent (not LaunchDaemon) so TCC permissions apply to the user.
+      Install:
+        cp com.superremote.srhost.plist ~/Library/LaunchAgents/
+        launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.superremote.srhost.plist
+      Stop:
+        launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/com.superremote.srhost.plist
+    -->
+</dict>
+</plist>

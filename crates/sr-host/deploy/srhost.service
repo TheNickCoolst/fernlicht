@@ -1,0 +1,18 @@
+[Unit]
+Description=SuperRemote host daemon (srhost)
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+# Adjust the binary path to your install location.
+ExecStart=%h/.cargo/bin/srhost --config %h/.config/superremote/srhost.conf
+Restart=on-failure
+RestartSec=2
+# Capture uses PipeWire/portal and input uses uinput: stay in the user session.
+# No polling timers: the daemon sleeps on its socket when idle.
+TimeoutStopSec=5
+Nice=0
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,40 @@
+[package]
+name = "sr-capture-macos"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "ScreenCaptureKit screen capturer for macOS"
+
+[dependencies]
+sr-core = { path = "../sr-core" }
+bytes = "1.5"
+smallvec = "1.13"
+
+[build-dependencies]
+cc = "1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-core-graphics = { version = "0.3", default-features = false, features = [
+    "std",
+    "CGError",
+    "CGDirectDisplay",
+    "CGDisplayConfiguration",
+    "libc",
+    "CGWindow",
+] }
+objc2-core-foundation = "0.3"
+objc2-core-media = "0.3"
+objc2-core-video = { version = "0.3", features = ["CVPixelBufferIOSurface", "objc2-io-surface"] }
+objc2-io-surface = "0.3"
+objc2-screen-capture-kit = "0.3"
+block2 = "0.6"
+dispatch2 = "0.3"
+
+[[bench]]
+name = "hotpaths"
+harness = false
+
+[dev-dependencies]
+libc = "0.2"

@@ -1,0 +1,34 @@
+[package]
+name = "sr-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "SuperRemote client binary"
+
+[[bin]]
+name = "srclient"
+path = "src/main.rs"
+
+[dependencies]
+sr-audio = { path = "../sr-audio" }
+
+# The app itself; other systems only get a message.
+[target.'cfg(target_os = "macos")'.dependencies]
+sr-core = { path = "../sr-core" }
+sr-crypto = { path = "../sr-crypto" }
+sr-codec-apple = { path = "../sr-codec-apple" }
+sr-proto = { path = "../sr-proto" }
+sr-transport = { path = "../sr-transport" }
+sr-viewer = { path = "../sr-viewer" }
+sr-joycon = { path = "../sr-joycon" }
+sr-input = { path = "../sr-input", features = ["client"] }
+log = "0.4"
+env_logger = "0.11"
+bytes = "1"
+
+[build-dependencies]
+cc = "1"
+
+[dev-dependencies]
+sr-testkit = { path = "../sr-testkit" }
+criterion = "0.5"

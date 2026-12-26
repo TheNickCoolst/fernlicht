@@ -1,0 +1,13 @@
+[package]
+name = "sr-fec"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Forward error correction for SuperRemote"
+
+[dependencies]
+sr-core = { path = "../sr-core" }
+
+[[bench]]
+name = "throughput"
+harness = false

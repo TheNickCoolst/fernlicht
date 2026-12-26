@@ -1,0 +1,26 @@
+[package]
+name = "sr-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Audio capture, Opus codec, playback and jitter buffer"
+
+[dependencies]
+sr-core = { path = "../sr-core" }
+bytes = "1.10"
+log = "0.4"
+opus-pure = "0.2.6"
+
+[dev-dependencies]
+sr-testkit = { path = "../sr-testkit" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+screencapturekit = { version = "12.0.2", features = ["macos_13_0"] }
+cpal = "0.18.2"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+cpal = "0.18.2"
+
+[[bench]]
+name = "hotpaths"
+harness = false

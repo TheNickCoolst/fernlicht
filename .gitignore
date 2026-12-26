@@ -1,0 +1,8 @@
+/target/
+**/*.rs.bk
+.DS_Store
+target/
+/off/
+crates/*/fuzz/corpus/
+TEST-RESULT-*.md
+dist/

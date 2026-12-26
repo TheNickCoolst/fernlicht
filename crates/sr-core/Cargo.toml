@@ -1,0 +1,14 @@
+[package]
+name = "sr-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Shared types, traits and configuration for SuperRemote (the contract between all crates)"
+
+[dependencies]
+smallvec = "1.13"
+bytes = "1.10"
+
+[[bench]]
+name = "hotpaths"
+harness = false

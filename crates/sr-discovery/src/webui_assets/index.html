@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>SuperRemote Host</title>
+<style>
+body{font-family:sans-serif;background:#111;color:#eee;margin:0;padding:16px}
+section{background:#1b1b1b;border:1px solid #333;border-radius:8px;padding:12px;margin:12px 0}
+h2{margin:0 0 8px 0;font-size:16px}
+button{background:#2a6df4;color:#fff;border:none;padding:6px 12px;border-radius:6px;cursor:pointer}
+input,select{background:#222;color:#eee;border:1px solid #444;padding:4px;border-radius:4px}
+.pin{font-size:32px;letter-spacing:4px;font-weight:bold}
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+label{display:block;margin:4px 0}
+</style>
+</head>
+<body>
+<h1>SuperRemote Host</h1>
+<section id="status"><h2>Status</h2><div id="st">loading...</div></section>
+<section id="pair"><h2>Pair a device</h2>
+<div class="pin" id="pin">----</div>
+<div id="pairinfo"></div>
+<button onclick="startPairing()">Start pairing</button>
+<button onclick="cancelPairing()">Cancel</button>
+</section>
+<section id="devices"><h2>Devices</h2><div id="devlist">loading...</div></section>
+<section id="settings"><h2>Settings</h2>
+<form id="settingsform">
+<label>Name <input name="name"></label>
+<label>Bitrate cap (kbps) <input name="bitrate_cap_kbps" type="number"></label>
+<label>FPS <input name="fps" type="number"></label>
+<label>Codec <select name="codec"><option>h264</option><option>hevc</option><option>av1</option></select></label>
+<label>Display <input name="display"></label>
+<label>Pairing required <input name="pairing_required" type="checkbox"></label>
+<button type="submit">Save</button>
+</form>
+</section>
+<script>
+const token = location.pathname.split('/')[2];
+const base = '/t/'+token;
+const hdr = {'X-SR-Token': token, 'Content-Type':'application/json'};
+async function api(path, opts){ opts=opts||{}; opts.headers=Object.assign({}, hdr, opts.headers||{}); const r=await fetch(base+path, opts); return r.json(); }
+async function loadStatus(){ const s=await api('/api/status'); document.getElementById('st').textContent = s.name+' '+s.state+' clients='+s.clients+' fps='+s.fps; }
+async function loadDevices(){ const d=await api('/api/devices'); const el=document.getElementById('devlist'); el.innerHTML=''; (d.devices||[]).forEach(dev=>{ const div=document.createElement('div'); div.textContent=dev.name+' '+dev.fingerprint+(dev.revoked?' (revoked)':''); const btn=document.createElement('button'); btn.textContent='Revoke'; btn.onclick=async()=>{ await api('/api/devices/'+dev.device_id+'/revoke',{method:'POST'}); loadDevices(); }; div.appendChild(btn); el.appendChild(div); }); }
+async function startPairing(){ const r=await api('/api/pairing',{method:'POST'}); document.getElementById('pin').textContent=r.display||r.pin||'----'; document.getElementById('pairinfo').textContent='expires in '+(r.expires_in_secs||0)+'s'; }
+async function cancelPairing(){ await api('/api/pairing/cancel',{method:'POST'}); document.getElementById('pin').textContent='----'; }
+async function loadSettings(){ const s=await api('/api/settings'); const f=document.getElementById('settingsform'); f.name.value=s.name; f.bitrate_cap_kbps.value=s.bitrate_cap_kbps; f.fps.value=s.fps; f.codec.value=s.codec; f.display.value=s.display; f.pairing_required.checked=s.pairing_required; }
+document.getElementById('settingsform').onsubmit=async(e)=>{ e.preventDefault(); const f=e.target; const payload={name:f.name.value,bitrate_cap_kbps:Number(f.bitrate_cap_kbps.value),fps:Number(f.fps.value),codec:f.codec.value,display:f.display.value,pairing_required:f.pairing_required.checked}; await api('/api/settings',{method:'POST',body:JSON.stringify(payload)}); alert('saved'); };
+loadStatus(); loadDevices(); loadSettings();
+</script>
+</body>
+</html>

@@ -1,0 +1,19 @@
+[package]
+name = "sr-android"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Native part of the Android client"
+
+[lib]
+name = "fernlicht"
+crate-type = ["cdylib"]
+
+[target.'cfg(target_os = "android")'.dependencies]
+sr-core = { path = "../sr-core" }
+sr-joycon = { path = "../sr-joycon" }
+sr-transport = { path = "../sr-transport" }
+sr-viewer = { path = "../sr-viewer" }
+jni = { version = "0.21", default-features = false }
+libc = "0.2"
+log = "0.4"

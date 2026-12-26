@@ -1,0 +1,9 @@
+[package]
+name = "sr-joycon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Joy-Con 2 reports to gamepad and mouse events"
+
+[dependencies]
+sr-core = { path = "../sr-core" }

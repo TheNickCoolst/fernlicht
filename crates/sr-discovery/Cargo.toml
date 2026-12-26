@@ -1,0 +1,25 @@
+[package]
+name = "sr-discovery"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "mDNS discovery, pairing UX and host config UI"
+
+[dependencies]
+sr-core = { path = "../sr-core" }
+sr-crypto = { path = "../sr-crypto", optional = true }
+socket2 = "0.6"
+getrandom = { version = "0.3", optional = true }
+
+[features]
+default = []
+# Pairing UX wrappers on top of sr-crypto's SPAKE2 PAKE. Enabled once sr-crypto lands.
+pairing = ["dep:sr-crypto", "dep:getrandom"]
+# Local loopback-only HTTP config UI.
+webui = ["dep:getrandom"]
+
+[[bench]]
+name = "bench"
+harness = false
+
+[dev-dependencies]

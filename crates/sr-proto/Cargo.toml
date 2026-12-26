@@ -1,0 +1,22 @@
+[package]
+name = "sr-proto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Wire protocol encoding and decoding for SuperRemote"
+
+[dependencies]
+sr-core = { path = "../sr-core" }
+
+[dev-dependencies]
+libc = "0.2"
+
+[[bench]]
+name = "proto"
+harness = false
+path = "benches/proto.rs"
+
+[[bench]]
+name = "hotpaths"
+harness = false
+path = "benches/hotpaths.rs"

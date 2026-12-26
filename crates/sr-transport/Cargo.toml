@@ -1,0 +1,22 @@
+[package]
+name = "sr-transport"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "UDP transport, fragmentation, NACK and pacing"
+
+[dependencies]
+sr-core = { path = "../sr-core" }
+sr-fec = { path = "../sr-fec" }
+socket2 = { version = "0.5", features = ["all"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_QoS",
+    "Win32_Networking_WinSock",
+    "Win32_System_LibraryLoader",
+] }

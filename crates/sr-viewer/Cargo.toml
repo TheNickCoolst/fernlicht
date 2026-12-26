@@ -1,0 +1,18 @@
+[package]
+name = "sr-viewer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "What every client needs: session, host list, discovery, controllers, sound"
+
+[dependencies]
+sr-core = { path = "../sr-core" }
+sr-crypto = { path = "../sr-crypto" }
+sr-proto = { path = "../sr-proto" }
+sr-transport = { path = "../sr-transport" }
+sr-audio = { path = "../sr-audio" }
+sr-joycon = { path = "../sr-joycon" }
+log = "0.4"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"

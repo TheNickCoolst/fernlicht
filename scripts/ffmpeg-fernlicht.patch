@@ -1,0 +1,658 @@
+diff --git a/fftools/ffmpeg.c b/fftools/ffmpeg.c
+index 186b549..1acffd9 100644
+--- a/fftools/ffmpeg.c
++++ b/fftools/ffmpeg.c
+@@ -838,7 +838,7 @@ static int check_keyboard_interaction(int64_t cur_time)
+     int i, key;
+     static int64_t last_time;
+     /* read_key() returns 0 on EOF */
+-    if (cur_time - last_time >= 100000) {
++    if (cur_time - last_time >= 10000) {
+         key =  read_key();
+         last_time = cur_time;
+     }else
+diff --git a/libavcodec/netlimit.h b/libavcodec/netlimit.h
+new file mode 100644
+index 0000000..c6e99c7
+--- /dev/null
++++ b/libavcodec/netlimit.h
+@@ -0,0 +1,152 @@
++/*
++ * This file is part of FFmpeg.
++ *
++ * FFmpeg is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * FFmpeg is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with FFmpeg; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++/**
++ * @file
++ * Keeps live video within what the network carries at the moment. That may
++ * change with every picture, so it comes with them: as metadata "limit", in
++ * kbit/s. Without it, or with 0, there is no limit.
++ */
++
++#ifndef AVCODEC_NETLIMIT_H
++#define AVCODEC_NETLIMIT_H
++
++#include <math.h>
++#include <stdlib.h>
++
++#include "libavutil/common.h"
++#include "libavutil/dict.h"
++#include "libavutil/frame.h"
++#include "libavutil/time.h"
++
++/** A picture may be so large that the network takes this long for it, in seconds. */
++#define NET_LIMIT_BUFFER 0.04
++/** While the network needs longer than this for what it has got, pictures are left out. */
++#define NET_LIMIT_FULL 0.1
++
++enum NetLimitKind {
++    NET_LIMIT_COMMON,   ///< most of them
++    NET_LIMIT_GOOD,     ///< one of a few that the others live on
++    NET_LIMIT_FINE,     ///< makes what stands still finer
++    NET_LIMIT_WHOLE,    ///< depends on no other
++    NET_LIMIT_KINDS
++};
++
++typedef struct NetLimit {
++    double half;        ///< codec-specific quality step that halves the size
++    int64_t rate;       ///< bit/s, 0 without a limit
++    int64_t came;       ///< when the last picture did, in microseconds
++    double interval;    ///< from one picture to the next, in seconds
++    double waiting;     ///< bits that the network has got and not carried yet
++    int whole;          ///< a picture that should depend on no other was left out
++    /// How large pictures of each kind would be at quality 0, in bits.
++    double size[NET_LIMIT_KINDS];
++} NetLimit;
++
++/**
++ * Take in a new picture.
++ * @return whether to encode it. If not, the network has more than enough to do.
++ */
++static inline int net_limit_admit(NetLimit *l, AVFrame *frame)
++{
++    const AVDictionaryEntry *e = av_dict_get(frame->metadata, "limit", NULL, 0);
++    const int64_t now = av_gettime_relative();
++    const double passed = l->came ? (now - l->came) * 1e-6 : 0;
++
++    l->came = now;
++    l->rate = e ? 1000 * FFMAX(strtoll(e->value, NULL, 10), 0) : 0;
++    // Quick to see that there are more pictures, slow to see that there are fewer.
++    if (passed > 0 && passed < 0.5)
++        l->interval += (passed - l->interval) / (!l->interval ? 1 : passed < l->interval ? 4 : 16);
++    else if (passed > 0 && !l->interval)
++        l->interval = 0.5;
++    if (!l->rate)
++        l->waiting = 0;
++    else
++        l->waiting = FFMAX(l->waiting - passed * l->rate, 0);
++    if (l->waiting > l->rate * NET_LIMIT_FULL) {
++        l->whole |= frame->pict_type == AV_PICTURE_TYPE_I;
++        return 0;
++    }
++    if (l->whole)
++        frame->pict_type = AV_PICTURE_TYPE_I;
++    l->whole = 0;
++    return 1;
++}
++
++/**
++ * The quality for the next picture: the one that is wanted, or as much coarser
++ * as it takes for the picture to fit in.
++ *
++ * @param share how many pictures' room it may take
++ */
++static inline float net_limit_quality(const NetLimit *l, enum NetLimitKind kind,
++                                      double share, float wanted, float coarsest)
++{
++    const double each = l->rate * l->interval;
++    double size = l->size[kind], room;
++
++    if (!l->rate)
++        return wanted;
++    if (kind == NET_LIMIT_WHOLE) {
++        // It is worth a short wait.
++        room = l->rate * NET_LIMIT_BUFFER * 2 - l->waiting;
++        size = FFMAX(size, 8 * l->size[NET_LIMIT_COMMON]);
++    } else
++        room = FFMIN(l->rate * NET_LIMIT_BUFFER - l->waiting, each * share);
++    room = FFMAX(room, each / 4);
++    if (size <= 0 || room <= 0)
++        return wanted;
++    return av_clipf(l->half * log2(size / room), wanted, FFMAX(wanted, coarsest));
++}
++
++/** Take in how large a picture has become that was made with this quality. */
++static inline void net_limit_encoded(NetLimit *l, enum NetLimitKind kind, float quality, int64_t bits)
++{
++    const double size = bits * exp2(quality / l->half);
++
++    if (l->rate)
++        l->waiting += bits;
++    // Quick to see that pictures need more, slow to see that they need less.
++    l->size[kind] += (size - l->size[kind]) / (size > l->size[kind] ? 1 : 4);
++}
++
++/**
++ * The limit as an encoder has to be told that shares it out among pictures
++ * which come `fps` times a second.
++ */
++static inline int64_t net_limit_rate(const NetLimit *l, double fps, int64_t usual)
++{
++    const int64_t rate = l->rate * av_clipd(l->interval * fps, 1, 10);
++
++    return l->rate && (rate < usual || usual <= 0) ? rate : usual;
++}
++
++/** For the encoder's own idea of how much may wait: only for surprises. */
++static inline int64_t net_limit_buffer(const NetLimit *l)
++{
++    return l->rate * FFMAX(NET_LIMIT_BUFFER, l->interval) * 2;
++}
++
++/** Whether a rate is so far from the one in use that it is worth a change. */
++static inline int net_limit_differs(int64_t used, int64_t wanted)
++{
++    return llabs(used - wanted) > used / 12;
++}
++
++#endif /* AVCODEC_NETLIMIT_H */
+diff --git a/libavcodec/nvenc.c b/libavcodec/nvenc.c
+index 6e73314..d68ae61 100644
+--- a/libavcodec/nvenc.c
++++ b/libavcodec/nvenc.c
+@@ -1153,6 +1153,26 @@ static av_cold int nvenc_setup_rate_control(AVCodecContext *avctx)
+         ctx->encode_config.rcParams.vbvBufferSize = avctx->rc_buffer_size = 0;
+         ctx->encode_config.rcParams.maxBitRate = avctx->rc_max_rate;
+     }
++    if (ctx->still_quality > 0 &&
++        (ctx->quality <= 0 || ctx->rc == NV_ENC_PARAMS_RC_CONSTQP || !ctx->support_dyn_bitrate)) {
++        av_log(avctx, AV_LOG_ERROR, "still_cq requires CQ and dynamic rate control\n");
++        return AVERROR(ENOSYS);
++    }
++    if (ctx->still_quality > 0) {
++        // Keep the 1080p defaults. Allow for a fixed header plus a residual
++        // that grows with the picture. Explicit kbit settings stay absolute.
++        const double area = av_clipd(avctx->width * (double)avctx->height / (1920 * 1080), 0.25, 4);
++        if (ctx->still_size < 0)
++            ctx->still_size = 1 + ceil(2 * area);
++        if (ctx->still_burst < 0)
++            ctx->still_burst = lrint(500 * area);
++    }
++    ctx->limit.half    = avctx->codec->id == AV_CODEC_ID_AV1 ? 7.0 : 6.0;
++    ctx->next_quality  = ctx->quality;
++    ctx->calm_after    = ctx->move_period;
++    ctx->usual_rate    = avctx->rc_max_rate;
++    ctx->usual_average = avctx->bit_rate;
++    ctx->usual_buffer  = avctx->rc_buffer_size;
+ 
+     return 0;
+ }
+@@ -1686,6 +1706,33 @@ static void compute_dar(AVCodecContext *avctx, int *dw, int *dh) {
+     av_reduce(dw, dh, sw, sh, 1024 * 1024);
+ }
+ 
++/**
++ * Players look at the middle, so the edges may be coarser while something moves.
++ */
++static av_cold int setup_block_maps(AVCodecContext *avctx)
++{
++    NvencContext *ctx = avctx->priv_data;
++    const int shift = avctx->codec->id == AV_CODEC_ID_H264 ? 4 :
++                      avctx->codec->id == AV_CODEC_ID_HEVC ? 5 : 6;
++    const int w = AV_CEIL_RSHIFT(avctx->width, shift), h = AV_CEIL_RSHIFT(avctx->height, shift);
++
++    ctx->blocks     = w * h;
++    ctx->block_maps = av_calloc(ctx->blocks, 2);
++    if (!ctx->block_maps)
++        return AVERROR(ENOMEM);
++    for (int y = 0; y < h; y++) {
++        for (int x = 0; x < w; x++) {
++            // The middle is a little below that of the screen, where figures stand.
++            const float dx = (x + 0.5f) / w * 2 - 1, dy = (y + 0.5f) / h * 2 - 1.1f;
++            const float edge = av_clipf((sqrtf(dx * dx + dy * dy / 2) - 0.3f) / 0.6f, 0, 1);
++
++            ctx->block_maps[ctx->blocks + y * w + x] = lrintf(ctx->move_edge * edge * edge * (3 - 2 * edge));
++        }
++    }
++    ctx->encode_config.rcParams.qpMapMode = NV_ENC_QP_MAP_DELTA;
++    return 0;
++}
++
+ static av_cold int nvenc_setup_encoder(AVCodecContext *avctx)
+ {
+     NvencContext *ctx = avctx->priv_data;
+@@ -1813,6 +1860,12 @@ static av_cold int nvenc_setup_encoder(AVCodecContext *avctx)
+     if (res)
+         return res;
+ 
++    if (ctx->still_quality > 0 && ctx->move_quality > 0 && ctx->move_edge) {
++        res = setup_block_maps(avctx);
++        if (res < 0)
++            return res;
++    }
++
+     res = nvenc_push_context(avctx);
+     if (res < 0)
+         return res;
+@@ -2087,6 +2140,7 @@ av_cold int ff_nvenc_encode_close(AVCodecContext *avctx)
+     av_frame_free(&ctx->frame);
+ 
+     av_freep(&ctx->sei_data);
++    av_freep(&ctx->block_maps);
+ 
+     if (ctx->nvencoder) {
+         p_nvenc->nvEncDestroyEncoder(ctx->nvencoder);
+@@ -2614,6 +2668,117 @@ static int nvenc_retrieve_frame_data(AVCodecContext *avctx, NV_ENC_LOCK_BITSTREA
+     return res;
+ }
+ 
++/**
++ * In a calm scene most things rest. There one sees more, and what is good stays
++ * so for nothing.
++ */
++static int is_calm(const NvencContext *ctx)
++{
++    return ctx->small_pictures >= ctx->calm_after;
++}
++
++/**
++ * While something moves, one picture of a few is good, and those between are
++ * coarser and live on what it brought. For the same data that looks better than
++ * pictures that are all alike.
++ */
++static float moving_quality(const AVCodecContext *avctx, const NvencContext *ctx, enum NetLimitKind *kind)
++{
++    const float coarsest = avctx->codec->id == AV_CODEC_ID_AV1 ? 63.0f : 51.0f;
++    *kind = NET_LIMIT_COMMON;
++    if (ctx->move_quality <= 0)
++        return ctx->quality;
++    if (ctx->moving_pictures % ctx->move_period)
++        return FFMIN(ctx->move_quality + ctx->move_weak, coarsest);
++    *kind = NET_LIMIT_GOOD;
++    return is_calm(ctx) ? ctx->quality : ctx->move_quality;
++}
++
++/**
++ * How much of what the network carries a picture may take, in pictures. The
++ * good ones get what the others leave.
++ */
++static double net_share(const NvencContext *ctx, enum NetLimitKind kind)
++{
++    if (kind == NET_LIMIT_FINE)
++        return 2;
++    if (ctx->move_quality <= 0 || ctx->move_period < 2)
++        return 1;
++    return kind == NET_LIMIT_GOOD ? 1 + 0.25 * (ctx->move_period - 1) : 0.75;
++}
++
++/**
++ * Tell the encoder about the limit of the network, without starting it anew:
++ * that would take a large picture, just when there is no room for one.
++ */
++static int follow_net_limit(AVCodecContext *avctx, NV_ENC_RC_PARAMS *rc)
++{
++    NvencContext *ctx     = avctx->priv_data;
++    const AVRational rate = { ctx->init_encode_params.frameRateNum,
++                              FFMAX(ctx->init_encode_params.frameRateDen, 1) };
++    const int64_t most    = net_limit_rate(&ctx->limit, av_q2d(rate), ctx->usual_rate);
++
++    if (most == avctx->rc_max_rate ||
++        (most != ctx->usual_rate && !net_limit_differs(avctx->rc_max_rate, most)))
++        return 0;
++    rc->maxBitRate     = most;
++    rc->averageBitRate = FFMIN(ctx->usual_average, most);
++    rc->vbvBufferSize  =
++        most < ctx->usual_rate ? net_limit_buffer(&ctx->limit) : ctx->usual_buffer;
++    return 1;
++}
++
++/**
++ * What moves hides how coarse it is, what stands still does not. So with
++ * still_cq a picture that stands still gets finer step by step, until something
++ * moves again.
++ */
++static void adapt_quality(NvencContext *ctx, const NvencFrameData *data, uint32_t size)
++{
++    const int fine = data->kind == NET_LIMIT_FINE;
++    const int64_t before = ctx->last_bits;
++    const int calm = is_calm(ctx);
++    int64_t bits = 8LL * size;
++
++    // As large as it would be at the usual quality: 7 more (AV1) or 6 more
++    // (H.264/HEVC) halve the data, but not the 1000 bits of an empty picture.
++    if (data->used_quality > ctx->quality && bits > 1000)
++        bits = 1000 + (bits - 1000) * exp2f((data->used_quality - ctx->quality) / ctx->limit.half);
++
++    ctx->last_bits = bits;
++    if (bits <= 1000LL * ctx->still_size) {
++        // Games show some pictures twice, that alone means nothing.
++        if (++ctx->still_pictures >= (fine ? 1 : 3) && ctx->next_quality > ctx->still_quality) {
++            ctx->next_quality = FFMAX(ctx->next_quality - ctx->still_step, ctx->still_quality);
++            ctx->allowance    = 1000LL * ctx->still_burst;
++        }
++        return;
++    }
++    ctx->still_pictures = 0;
++    if (!fine)
++        ctx->moving_pictures++;
++    if (bits > 1000LL * ctx->move_calm * (calm ? 2 : 1)) {
++        // The first good picture of a calm scene brings what was missing. When the
++        // next is large too, things move all over: wait longer before each try.
++        if (calm && data->wanted_quality == ctx->quality)
++            ctx->calm_after = FFMIN(ctx->calm_after * 4, 1000);
++        else if (data->wanted_quality > ctx->move_quality)
++            ctx->calm_after = ctx->move_period;
++        ctx->small_pictures = 0;
++    } else if (!calm)
++        ctx->small_pictures++;
++    // The pictures after a step bring what was missing, soon each one less than
++    // the one before. Where something moves they stay large.
++    if (fine && bits > before - before / 4) {
++        if (ctx->allowance > 0)
++            ctx->allowance -= bits;
++        else {
++            ctx->next_quality    = ctx->quality;
++            ctx->moving_pictures = 1;
++        }
++    }
++}
++
+ static int process_output_surface(AVCodecContext *avctx, AVPacket *pkt, NvencSurface *tmpoutsurf)
+ {
+     NvencContext *ctx = avctx->priv_data;
+@@ -2705,6 +2870,15 @@ static int process_output_surface(AVCodecContext *avctx, AVPacket *pkt, NvencSur
+     if (res < 0)
+         goto error2;
+ 
++    // The encoder can return an earlier picture after submitting the next.
++    // Use the same input slot as its timestamp and opaque data.
++    {
++        const NvencFrameData *data = &ctx->frame_data_array[lock_params.outputDuration];
++        net_limit_encoded(&ctx->limit, data->kind, data->used_quality, 8LL * pkt->size);
++        if (ctx->still_quality > 0)
++            adapt_quality(ctx, data, pkt->size);
++    }
++
+     return 0;
+ 
+ error:
+@@ -2847,6 +3021,9 @@ static void reconfig_encoder(AVCodecContext *avctx, const AVFrame *frame)
+     NVENCSTATUS ret;
+ 
+     NV_ENC_RECONFIGURE_PARAMS params = { 0 };
++    NV_ENC_CONFIG proposed = ctx->encode_config;
++    NvencFrameData *data = &ctx->frame_data_array[ctx->frame_data_array_pos];
++    int net_changed = 0;
+     int needs_reconfig = 0;
+     int needs_encode_config = 0;
+     int reconfig_bitrate = 0, reconfig_dar = 0;
+@@ -2854,6 +3031,8 @@ static void reconfig_encoder(AVCodecContext *avctx, const AVFrame *frame)
+
+     params.version = NV_ENC_RECONFIGURE_PARAMS_VER;
+     params.reInitEncodeParams = ctx->init_encode_params;
++    // Keep the live configuration intact until the driver accepts the change.
++    params.reInitEncodeParams.encodeConfig = &proposed;
+
+     compute_dar(avctx, &dw, &dh);
+     if (dw != ctx->init_encode_params.darWidth || dh != ctx->init_encode_params.darHeight) {
+@@ -2904,6 +3083,33 @@ static void reconfig_encoder(AVCodecContext *avctx, const AVFrame *frame)
+             params.resetEncoder = 1;
+             params.forceIDR = 1;
+
++            needs_encode_config = 1;
++            needs_reconfig = 1;
++        } else if (follow_net_limit(avctx, &proposed.rcParams)) {
++            net_changed = needs_encode_config = needs_reconfig = 1;
++        }
++    }
++
++    if (ctx->still_quality > 0) {
++        NV_ENC_RC_PARAMS *rc = &proposed.rcParams;
++        // A picture that depends on no other is large enough as it is.
++        const int whole = (ctx->forced_idr >= 0 && frame->pict_type == AV_PICTURE_TYPE_I) ||
++                          !ctx->frame_idx_counter || ctx->since_whole >= ctx->encode_config.gopLength;
++        const int fine = ctx->next_quality < ctx->quality;
++        enum NetLimitKind kind = whole ? NET_LIMIT_WHOLE : NET_LIMIT_FINE;
++        const float wanted = whole ? ctx->quality : fine ? ctx->next_quality : moving_quality(avctx, ctx, &kind);
++        const float used = net_limit_quality(&ctx->limit, kind, net_share(ctx, kind), wanted,
++                                             avctx->codec->id == AV_CODEC_ID_AV1 ? 63 : 51);
++        const int quality = used * 256.0f;
++
++        if (whole)
++            ctx->moving_pictures = ctx->since_whole = 0;
++        ctx->since_whole++;
++        data->wanted_quality = wanted;
++        data->kind = kind;
++        if (quality != (rc->targetQuality << 8 | rc->targetQualityLSB)) {
++            rc->targetQuality = quality >> 8;
++            rc->targetQualityLSB = quality & 0xff;
+             needs_encode_config = 1;
+             needs_reconfig = 1;
+         }
+@@ -2922,14 +3128,17 @@ static void reconfig_encoder(AVCodecContext *avctx, const AVFrame *frame)
+                 ctx->init_encode_params.darWidth = dw;
+             }
+ 
+-            if (reconfig_bitrate) {
+-                ctx->encode_config.rcParams.averageBitRate = params.reInitEncodeParams.encodeConfig->rcParams.averageBitRate;
+-                ctx->encode_config.rcParams.maxBitRate = params.reInitEncodeParams.encodeConfig->rcParams.maxBitRate;
+-                ctx->encode_config.rcParams.vbvBufferSize = params.reInitEncodeParams.encodeConfig->rcParams.vbvBufferSize;
++            if (needs_encode_config)
++                ctx->encode_config.rcParams = proposed.rcParams;
++            if (net_changed) {
++                avctx->bit_rate       = proposed.rcParams.averageBitRate;
++                avctx->rc_max_rate    = proposed.rcParams.maxBitRate;
++                avctx->rc_buffer_size = proposed.rcParams.vbvBufferSize;
+             }
+-
+         }
+     }
++    data->used_quality = ctx->encode_config.rcParams.targetQuality +
++                         ctx->encode_config.rcParams.targetQualityLSB / 256.0f;
+ }
+
+ #ifdef NVENC_HAVE_HEVC_AND_AV1_MASTERING_METADATA
+@@ -3055,6 +3264,11 @@ static int nvenc_send_frame(AVCodecContext *avctx, const AVFrame *frame)
+         pic_params.inputHeight = in_surf->height;
+         pic_params.inputPitch = in_surf->pitch;
+         pic_params.outputBitstream = in_surf->output_surface;
++        if (ctx->block_maps) {
++            const NvencFrameData *data = &ctx->frame_data_array[ctx->frame_data_array_pos];
++            pic_params.qpDeltaMap     = ctx->block_maps + (data->wanted_quality > ctx->quality ? ctx->blocks : 0);
++            pic_params.qpDeltaMapSize = ctx->blocks;
++        }
+ 
+         if (avctx->flags & AV_CODEC_FLAG_INTERLACED_DCT) {
+             if (frame->flags & AV_FRAME_FLAG_TOP_FIELD_FIRST)
+@@ -3180,7 +3394,7 @@ static int nvenc_send_frame(AVCodecContext *avctx, const AVFrame *frame)
+ int ff_nvenc_receive_packet(AVCodecContext *avctx, AVPacket *pkt)
+ {
+     NvencSurface *tmp_out_surf;
+-    int res, res2;
++    int res, res2, admitted = 1;
+ 
+     NvencContext *ctx = avctx->priv_data;
+ 
+@@ -3193,9 +3407,11 @@ int ff_nvenc_receive_packet(AVCodecContext *avctx, AVPacket *pkt)
+         res = ff_encode_get_frame(avctx, frame);
+         if (res < 0 && res != AVERROR_EOF)
+             return res;
++        admitted = res < 0 || net_limit_admit(&ctx->limit, frame);
+     }
+ 
+-    res = nvenc_send_frame(avctx, frame);
++    // Without a picture this would be the end of the stream.
++    res = admitted ? nvenc_send_frame(avctx, frame) : 0;
+     if (res < 0) {
+         if (res != AVERROR(EAGAIN))
+             return res;
+diff --git a/libavcodec/nvenc.h b/libavcodec/nvenc.h
+index acde2a4..66c83ff 100644
+--- a/libavcodec/nvenc.h
++++ b/libavcodec/nvenc.h
+@@ -35,6 +35,7 @@ typedef void ID3D11Device;
+ #include "libavutil/fifo.h"
+ #include "libavutil/opt.h"
+ #include "hwconfig.h"
++#include "netlimit.h"
+ 
+ #include "avcodec.h"
+ 
+@@ -97,6 +98,9 @@ typedef struct NvencSurface
+ typedef struct NvencFrameData
+ {
+     int64_t duration;
++    enum NetLimitKind kind;
++    float wanted_quality;
++    float used_quality;
+
+     void        *frame_opaque;
+     AVBufferRef *frame_opaque_ref;
+@@ -240,6 +244,29 @@ typedef struct NvencContext
+     int strict_gop;
+     int aq_strength;
+     float quality;
++    float still_quality;
++    int still_size;
++    float still_step;
++    float next_quality;     ///< for the next picture, with still_quality
++    int still_burst;
++    int still_pictures;     ///< that have come in a row
++    int64_t last_bits;      ///< size of the picture before
++    int64_t allowance;      ///< bits that a step may still cost
++    float move_quality;
++    int move_period;
++    float move_weak;
++    int move_edge;
++    int move_calm;
++    int moving_pictures;    ///< since the last one that depends on no other
++    int since_whole;        ///< the same, with those that stand still
++    int small_pictures;     ///< in a row
++    int calm_after;         ///< so many of them
++    int8_t *block_maps;     ///< for the quantiser: one of zeros, then one with coarser edges
++    int blocks;             ///< in each map
++    NetLimit limit;
++    int64_t usual_rate;     ///< these three: without a limit
++    int64_t usual_average;
++    int usual_buffer;
+     int aud;
+     int bluray_compat;
+     int qmin;
+diff --git a/libavcodec/nvenc_av1.c b/libavcodec/nvenc_av1.c
+index b687260..ed023c8 100644
+--- a/libavcodec/nvenc_av1.c
++++ b/libavcodec/nvenc_av1.c
+@@ -109,6 +109,23 @@ static const AVOption options[] = {
+                                                             OFFSET(rc_lookahead), AV_OPT_TYPE_INT,   { .i64 = 0 }, 0, INT_MAX, VE },
+     { "cq",           "Set target quality level (0 to 63, 0 means automatic) for constant quality mode in VBR rate control",
+                                                             OFFSET(quality),      AV_OPT_TYPE_FLOAT, { .dbl = 0.}, 0., 63., VE },
++    { "still_cq",     "With cq: quality level that a picture reaches step by step while it stands still (0 means none)",
++                                                            OFFSET(still_quality), AV_OPT_TYPE_FLOAT, { .dbl = 0.}, 0., 63., VE },
++    { "still_size",   "With still_cq: largest picture, in kbit, that counts as one that has not changed (-1: auto)",
++                                                            OFFSET(still_size),   AV_OPT_TYPE_INT,   { .i64 = -1 }, -1, 100000, VE },
++    { "still_step",   "With still_cq: size of a step",      OFFSET(still_step),   AV_OPT_TYPE_FLOAT, { .dbl = 4.}, 0.1, 63., VE },
++    { "still_burst",  "With still_cq: what a step may cost, in kbit, before it counts as movement (-1: auto)",
++                                                            OFFSET(still_burst),  AV_OPT_TYPE_INT,   { .i64 = -1 }, -1, 100000, VE },
++    { "move_cq",      "With still_cq: quality level while something moves (0 means that of cq)",
++                                                            OFFSET(move_quality), AV_OPT_TYPE_FLOAT, { .dbl = 0.}, 0., 63., VE },
++    { "move_period",  "With move_cq: one picture of this many is a good one",
++                                                            OFFSET(move_period),  AV_OPT_TYPE_INT,   { .i64 = 1 }, 1, 1000, VE },
++    { "move_weak",    "With move_cq: how much coarser the others are",
++                                                            OFFSET(move_weak),    AV_OPT_TYPE_FLOAT, { .dbl = 0.}, 0., 63., VE },
++    { "move_edge",    "With move_cq: how much coarser the edges are, in steps of the quantiser (0 to 255)",
++                                                            OFFSET(move_edge),    AV_OPT_TYPE_INT,   { .i64 = 0 }, 0, 100, VE },
++    { "move_calm",    "With move_cq: good pictures get the quality of cq in scenes where none is larger than this (in kbit)",
++                                                            OFFSET(move_calm),    AV_OPT_TYPE_INT,   { .i64 = 0 }, 0, 100000, VE },
+     { "init_qpP",     "Initial QP value for P frame",       OFFSET(init_qp_p),    AV_OPT_TYPE_INT,   { .i64 = -1 }, -1, 255, VE },
+     { "init_qpB",     "Initial QP value for B frame",       OFFSET(init_qp_b),    AV_OPT_TYPE_INT,   { .i64 = -1 }, -1, 255, VE },
+     { "init_qpI",     "Initial QP value for I frame",       OFFSET(init_qp_i),    AV_OPT_TYPE_INT,   { .i64 = -1 }, -1, 255, VE },
+diff --git a/libavcodec/nvenc_h264.c b/libavcodec/nvenc_h264.c
+index 103c9a9..c93491a 100644
+--- a/libavcodec/nvenc_h264.c
++++ b/libavcodec/nvenc_h264.c
+@@ -117,6 +117,23 @@ static const AVOption options[] = {
+                                                             OFFSET(aq_strength),  AV_OPT_TYPE_INT,   { .i64 = 8 }, 1, 15, VE },
+     { "cq",           "Set target quality level (0 to 51, 0 means automatic) for constant quality mode in VBR rate control",
+                                                             OFFSET(quality),      AV_OPT_TYPE_FLOAT, { .dbl = 0.}, 0., 51., VE },
++    { "still_cq",     "With cq: quality level that a picture reaches step by step while it stands still (0 means none)",
++                                                            OFFSET(still_quality), AV_OPT_TYPE_FLOAT, { .dbl = 0.}, 0., 51., VE },
++    { "still_size",   "With still_cq: largest picture, in kbit, that counts as one that has not changed (-1: auto)",
++                                                            OFFSET(still_size),   AV_OPT_TYPE_INT,   { .i64 = -1 }, -1, 100000, VE },
++    { "still_step",   "With still_cq: size of a step",      OFFSET(still_step),   AV_OPT_TYPE_FLOAT, { .dbl = 4.}, 0.1, 63., VE },
++    { "still_burst",  "With still_cq: what a step may cost, in kbit, before it counts as movement (-1: auto)",
++                                                            OFFSET(still_burst),  AV_OPT_TYPE_INT,   { .i64 = -1 }, -1, 100000, VE },
++    { "move_cq",      "With still_cq: quality level while something moves (0 means that of cq)",
++                                                            OFFSET(move_quality), AV_OPT_TYPE_FLOAT, { .dbl = 0.}, 0., 51., VE },
++    { "move_period",  "With move_cq: one picture of this many is a good one",
++                                                            OFFSET(move_period),  AV_OPT_TYPE_INT,   { .i64 = 1 }, 1, 1000, VE },
++    { "move_weak",    "With move_cq: how much coarser the others are",
++                                                            OFFSET(move_weak),    AV_OPT_TYPE_FLOAT, { .dbl = 0.}, 0., 51., VE },
++    { "move_edge",    "With move_cq: how much coarser the edges are, in steps of the quantiser (0 to 51)",
++                                                            OFFSET(move_edge),    AV_OPT_TYPE_INT,   { .i64 = 0 }, 0, 51, VE },
++    { "move_calm",    "With move_cq: good pictures get the quality of cq in scenes where none is larger than this (in kbit)",
++                                                            OFFSET(move_calm),    AV_OPT_TYPE_INT,   { .i64 = 0 }, 0, 100000, VE },
+     { "aud",          "Use access unit delimiters",         OFFSET(aud),          AV_OPT_TYPE_BOOL,  { .i64 = 0 }, 0, 1, VE },
+     { "bluray-compat", "Bluray compatibility workarounds",  OFFSET(bluray_compat),AV_OPT_TYPE_BOOL,  { .i64 = 0 }, 0, 1, VE },
+     { "init_qpP",     "Initial QP value for P frame",       OFFSET(init_qp_p),    AV_OPT_TYPE_INT,   { .i64 = -1 }, -1, 51, VE },
+diff --git a/libavcodec/nvenc_hevc.c b/libavcodec/nvenc_hevc.c
+index 94ba34c..e551594 100644
+--- a/libavcodec/nvenc_hevc.c
++++ b/libavcodec/nvenc_hevc.c
+@@ -112,6 +112,23 @@ static const AVOption options[] = {
+                                                             OFFSET(aq_strength),  AV_OPT_TYPE_INT,   { .i64 = 8 }, 1, 15, VE },
+     { "cq",           "Set target quality level (0 to 51, 0 means automatic) for constant quality mode in VBR rate control",
+                                                             OFFSET(quality),      AV_OPT_TYPE_FLOAT, { .dbl = 0.}, 0., 51., VE },
++    { "still_cq",     "With cq: quality level that a picture reaches step by step while it stands still (0 means none)",
++                                                            OFFSET(still_quality), AV_OPT_TYPE_FLOAT, { .dbl = 0.}, 0., 51., VE },
++    { "still_size",   "With still_cq: largest picture, in kbit, that counts as one that has not changed (-1: auto)",
++                                                            OFFSET(still_size),   AV_OPT_TYPE_INT,   { .i64 = -1 }, -1, 100000, VE },
++    { "still_step",   "With still_cq: size of a step",      OFFSET(still_step),   AV_OPT_TYPE_FLOAT, { .dbl = 4.}, 0.1, 63., VE },
++    { "still_burst",  "With still_cq: what a step may cost, in kbit, before it counts as movement (-1: auto)",
++                                                            OFFSET(still_burst),  AV_OPT_TYPE_INT,   { .i64 = -1 }, -1, 100000, VE },
++    { "move_cq",      "With still_cq: quality level while something moves (0 means that of cq)",
++                                                            OFFSET(move_quality), AV_OPT_TYPE_FLOAT, { .dbl = 0.}, 0., 51., VE },
++    { "move_period",  "With move_cq: one picture of this many is a good one",
++                                                            OFFSET(move_period),  AV_OPT_TYPE_INT,   { .i64 = 1 }, 1, 1000, VE },
++    { "move_weak",    "With move_cq: how much coarser the others are",
++                                                            OFFSET(move_weak),    AV_OPT_TYPE_FLOAT, { .dbl = 0.}, 0., 51., VE },
++    { "move_edge",    "With move_cq: how much coarser the edges are, in steps of the quantiser (0 to 51)",
++                                                            OFFSET(move_edge),    AV_OPT_TYPE_INT,   { .i64 = 0 }, 0, 51, VE },
++    { "move_calm",    "With move_cq: good pictures get the quality of cq in scenes where none is larger than this (in kbit)",
++                                                            OFFSET(move_calm),    AV_OPT_TYPE_INT,   { .i64 = 0 }, 0, 100000, VE },
+     { "aud",          "Use access unit delimiters",         OFFSET(aud),          AV_OPT_TYPE_BOOL,  { .i64 = 0 }, 0, 1, VE },
+     { "bluray-compat", "Bluray compatibility workarounds",  OFFSET(bluray_compat),AV_OPT_TYPE_BOOL,  { .i64 = 0 }, 0, 1, VE },
+     { "init_qpP",     "Initial QP value for P frame",       OFFSET(init_qp_p),    AV_OPT_TYPE_INT,   { .i64 = -1 }, -1, 51, VE },
+diff --git a/libavfilter/f_metadata.c b/libavfilter/f_metadata.c
+index 218ba52..0745950 100644
+--- a/libavfilter/f_metadata.c
++++ b/libavfilter/f_metadata.c
+@@ -107,7 +107,7 @@ static const AVOption filt_name##_options[] = { \
+     {   "delete", "delete metadata",     0,              AV_OPT_TYPE_CONST,  {.i64 = METADATA_DELETE }, 0, 0, FLAGS, .unit = "mode" }, \
+     {   "print",  "print metadata",      0,              AV_OPT_TYPE_CONST,  {.i64 = METADATA_PRINT },  0, 0, FLAGS, .unit = "mode" }, \
+     { "key",   "set metadata key",       OFFSET(key),    AV_OPT_TYPE_STRING, {.str = NULL }, 0, 0, FLAGS }, \
+-    { "value", "set metadata value",     OFFSET(value),  AV_OPT_TYPE_STRING, {.str = NULL }, 0, 0, FLAGS }, \
++    { "value", "set metadata value",     OFFSET(value),  AV_OPT_TYPE_STRING, {.str = NULL }, 0, 0, FLAGS|AV_OPT_FLAG_RUNTIME_PARAM }, \
+     { "function", "function for comparing values", OFFSET(function), AV_OPT_TYPE_INT, {.i64 = 0 }, 0, METADATAF_NB-1, FLAGS, .unit = "function" }, \
+     {   "same_str",    NULL, 0, AV_OPT_TYPE_CONST, {.i64 = METADATAF_SAME_STR },    0, 3, FLAGS, .unit = "function" }, \
+     {   "starts_with", NULL, 0, AV_OPT_TYPE_CONST, {.i64 = METADATAF_STARTS_WITH }, 0, 0, FLAGS, .unit = "function" }, \
+@@ -410,6 +410,7 @@ const FFFilter ff_vf_metadata = {
+     .uninit      = uninit,
+     FILTER_INPUTS(inputs),
+     FILTER_OUTPUTS(ff_video_default_filterpad),
++    .process_command = ff_filter_process_command,
+     .flags_internal = FF_FILTER_FLAG_DYNAMIC_FRAME_PARAMS,
+ };
+ #endif /* CONFIG_METADATA_FILTER */

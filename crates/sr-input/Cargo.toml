@@ -1,0 +1,18 @@
+[package]
+name = "sr-input"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "SuperRemote input injection"
+
+[dependencies]
+sr-core = { path = "../sr-core" }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_UI_Input_KeyboardAndMouse"] }
+vigem-client = "0.1.4"
+log = "0.4"
+
+[features]
+default = []
+client = []

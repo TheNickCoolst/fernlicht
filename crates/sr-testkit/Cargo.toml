@@ -1,0 +1,15 @@
+[package]
+name = "sr-testkit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Loopback E2E tests, network impairment sim, benchmarks and CI"
+
+[dependencies]
+sr-core = { path = "../sr-core" }
+bytes = "1.10"
+smallvec = "1.13"
+
+[dev-dependencies]
+sr-proto = { path = "../sr-proto" }
+sr-transport = { path = "../sr-transport" }

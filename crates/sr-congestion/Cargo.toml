@@ -1,0 +1,9 @@
+[package]
+name = "sr-congestion"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Congestion control and adaptive quality controller"
+
+[dependencies]
+sr-core = { path = "../sr-core" }

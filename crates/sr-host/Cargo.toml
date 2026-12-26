@@ -1,0 +1,65 @@
+[package]
+name = "sr-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "SuperRemote host daemon binary"
+
+[lib]
+name = "sr_host"
+path = "src/lib.rs"
+
+[[bin]]
+name = "srhost"
+path = "src/main.rs"
+
+[[bench]]
+name = "hotpaths"
+harness = false
+
+[dependencies]
+sr-core = { path = "../sr-core" }
+bytes = "1"
+sr-crypto = { path = "../sr-crypto" }
+sr-proto = { path = "../sr-proto" }
+sr-transport = { path = "../sr-transport" }
+sr-input = { path = "../sr-input" }
+sr-audio = { path = "../sr-audio" }
+sr-discovery = { path = "../sr-discovery" }
+log = "0.4"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+sr-capture-macos = { path = "../sr-capture-macos" }
+sr-codec-apple = { path = "../sr-codec-apple" }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+sr-capture-windows = { path = "../sr-capture-windows" }
+sr-codec-windows = { path = "../sr-codec-windows" }
+windows-sys = { version = "0.59", features = [
+    "Wdk_Graphics_Direct3D",
+    "Wdk_System_SystemServices",
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_System_Console",
+    "Win32_System_DataExchange",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Power",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_Controls",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+sr-capture-linux = { path = "../sr-capture-linux" }
+sr-codec-linux = { path = "../sr-codec-linux" }
+
+[dev-dependencies]
+sr-viewer = { path = "../sr-viewer" }

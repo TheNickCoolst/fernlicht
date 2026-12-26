@@ -1,0 +1,19 @@
+[package]
+name = "sr-codec-linux"
+version.workspace = true
+edition.workspace = true
+description = "VA-API (+ NVENC) encoder and decoder for Linux"
+
+[dependencies]
+sr-core = { path = "../sr-core" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libloading = "0.8"
+
+[dev-dependencies]
+libc = "0.2"
+sr-testkit = { path = "../sr-testkit" }
+
+[[bench]]
+name = "hotpaths"
+harness = false

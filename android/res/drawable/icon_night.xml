@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Same drawing as scripts/make-icon.swift, in the coordinates of an
+     adaptive icon: the 824 pt tile fills the visible part. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="1236" android:viewportHeight="1236">
+    <path android:pathData="M0,0H1236V1236H0Z">
+        <aapt:attr name="android:fillColor">
+            <gradient android:type="linear" android:startX="618" android:startY="206" android:endX="618" android:endY="1030"><item android:offset="0" android:color="#2B4BC9" /><item android:offset="1" android:color="#0A1030" /></gradient>
+        </aapt:attr>
+    </path>
+    <path android:pathData="M0,0H1236V1236H0Z">
+        <aapt:attr name="android:fillColor">
+            <gradient android:type="radial" android:centerX="696" android:centerY="618" android:gradientRadius="430"><item android:offset="0" android:color="#BF7FB2FF" /><item android:offset="1" android:color="#007FB2FF" /></gradient>
+        </aapt:attr>
+    </path>
+</vector>

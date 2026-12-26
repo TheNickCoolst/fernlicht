@@ -1,0 +1,15 @@
+[package]
+name = "sr-codec-apple"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "VideoToolbox video encoder and decoder for macOS"
+
+[dependencies]
+sr-core = { path = "../sr-core" }
+bytes = "1.10"
+memchr = "2.8"
+
+[[bench]]
+name = "annexb"
+harness = false
