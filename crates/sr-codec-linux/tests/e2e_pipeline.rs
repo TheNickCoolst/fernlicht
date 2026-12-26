@@ -28,7 +28,7 @@ fn encode_decode_roundtrip_returns_clear_errors_without_hardware() {
     // encode must return an error, never panic, on the (unconfigured) encoder.
     assert!(enc.encode(&frame, true).is_err());
 
-    // Decoder side: unconfigured decode returns InvalidState, whatever the data.
+    // Decoder side: without hardware it cannot be configured, and decodes nothing.
     let mut dec = default_decoder();
     let dcfg = DecoderConfig {
         width: 64,
@@ -36,6 +36,14 @@ fn encode_decode_roundtrip_returns_clear_errors_without_hardware() {
         ..Default::default()
     };
     assert!(dec.configure(&dcfg).is_err());
-    assert!(matches!(dec.decode(&[], 0), Err(Error::InvalidState(_))));
+    assert!(dec.decode(&[0, 0, 0, 1, 0x65], 0).is_err());
+    // Where there is a real decoder, even no data is too early. The stub on other
+    // systems has nothing to do then.
+    let nothing = dec.decode(&[], 0);
+    if cfg!(target_os = "linux") {
+        assert!(matches!(nothing, Err(Error::InvalidState(_))));
+    } else {
+        assert!(matches!(nothing, Ok(None)));
+    }
     let _ = dec.flush();
 }
