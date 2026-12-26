@@ -177,27 +177,24 @@ fn the_client_can_draw_the_pointer() {
     };
     let moves = [
         (100, InputEvent::mouse_abs(10_000, 20_000)),
-        (900, InputEvent::MouseMoveRel { dx: 16, dy: -12 }),
+        (750, InputEvent::MouseMoveRel { dx: 16, dy: -12 }),
         (1000, InputEvent::MouseMoveRel { dx: 16, dy: 0 }),
         (1500, InputEvent::mouse_abs(30_000, 40_000)),
     ];
     let told = watch(host, true, 3300, &moves, None);
-    let pointers: Vec<(u64, Pointer)> = told
+    let pointers: Vec<Pointer> = told
         .into_iter()
-        .map(|(at, pointer)| {
-            (
-                at.as_millis() as u64,
-                pointer.expect("never in the picture"),
-            )
-        })
+        .map(|(_, pointer)| pointer.expect("never in the picture"))
         .collect();
-    assert!(pointers.iter().all(|(_, p)| p.display == DISPLAY));
+    assert!(pointers.iter().all(|p| p.display == DISPLAY));
+    let said: Vec<_> = pointers
+        .iter()
+        .map(|p| (p.shape.as_ref().map(|s| (s.width, s.hotspot_x)), p.at))
+        .collect();
+    assert!(said.windows(2).all(|s| s[0] != s[1]), "repeated: {said:?}");
 
     // Each shape for a while, among them one that takes many messages.
-    let mut shapes: Vec<_> = pointers
-        .iter()
-        .map(|(_, p)| p.shape.as_ref().map(|s| (s.width, s.hotspot_x)))
-        .collect();
+    let mut shapes: Vec<_> = said.iter().map(|(shape, _)| *shape).collect();
     shapes.dedup();
     let expected = [
         None,
@@ -209,14 +206,11 @@ fn the_client_can_draw_the_pointer() {
     ];
     assert_eq!(shapes, expected);
 
-    // Where it is only comes along while the client cannot know it.
-    let at = |from: u64, to: u64| {
-        let shown = pointers.iter().filter(|(_, p)| p.shape.is_some());
-        shown
-            .filter(|(ms, _)| (from..to).contains(ms))
-            .map(|(_, p)| p.at)
-            .collect::<Vec<_>>()
-    };
+    // Where it is only comes along while the client cannot know it. When exactly does
+    // not matter, for a busy machine takes its time.
+    let shown = said.iter().filter(|(shape, _)| shape.is_some());
+    let mut places: Vec<_> = shown.map(|(_, at)| *at).collect();
+    places.dedup();
     let moved = |x: u32, y: i32| {
         let y = 20_000 + y * 65_536 / i32::from(DISPLAY.1);
         Some((
@@ -224,23 +218,7 @@ fn the_client_can_draw_the_pointer() {
             y as u16,
         ))
     };
-    assert!(
-        at(500, 900).iter().all(Option::is_none),
-        "{:?}",
-        at(500, 900)
-    );
-    assert_eq!(at(900, 1000), [moved(16, -12)]);
-    assert!(
-        at(1000, 1500).iter().all(|&at| at == moved(32, -12)),
-        "{:?}",
-        at(1000, 1500)
-    );
-    assert!(
-        at(1500, 3300).iter().all(Option::is_none),
-        "{:?}",
-        at(1500, 3300)
-    );
-    assert!(at(1500, 3300).len() >= 3);
+    assert_eq!(places, [None, moved(16, -12), moved(32, -12), None]);
 }
 
 #[test]

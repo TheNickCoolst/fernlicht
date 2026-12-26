@@ -213,7 +213,8 @@ mod tests {
                 is_on,
                 wanted,
                 || told.set(told.get() + 1),
-                (ms(10), ms(400)),
+                // Long enough for all attempts, even on a machine that wakes up late.
+                (ms(250), ms(10_000)),
             );
             (result.is_ok(), tries.get(), told.get())
         };
@@ -222,7 +223,7 @@ mod tests {
         // Off: that is known after the usual time.
         let (done, tries, told) = run(|| false, 1000, 1000);
         assert!(
-            !done && (2..=6).contains(&tries) && told == 0,
+            !done && (2..=126).contains(&tries) && told == 0,
             "{tries} {told}"
         );
         // The user does not want to wait any longer.

@@ -49,6 +49,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --workspace --all-targets
+      # GitHub's Macs run jobs as work that can wait: to save power, their timers fire up
+      # to 75 ms late. Tests that measure time need them to be on time.
+      - if: runner.os == 'macOS'
+        run: sudo sysctl kern.timer.coalescing_enabled=0
       - run: cargo test --workspace --no-fail-fast
 
   check-windows:
