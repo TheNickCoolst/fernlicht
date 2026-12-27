@@ -152,12 +152,11 @@ impl Encoder {
 
     fn encode_rows(&self, data: &[&[u8]], parity: &mut [&mut [u8]], len: usize) {
         let kernel = self.kernel;
-        for j in 0..self.r {
-            let p = &mut parity[j][..len];
+        for (row, shard) in self.coeffs.chunks_exact(self.k).zip(parity) {
+            let p = &mut shard[..len];
             p.fill(0);
-            for i in 0..self.k {
-                let c = self.coeffs[j * self.k + i];
-                kernel.mul_add(p, &data[i][..len], &FACTOR_TABLES[c as usize]);
+            for (&c, &src) in row.iter().zip(data) {
+                kernel.mul_add(p, src, &FACTOR_TABLES[c as usize]);
             }
         }
     }

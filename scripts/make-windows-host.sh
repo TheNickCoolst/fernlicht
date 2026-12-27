@@ -11,6 +11,13 @@ out=dist/Fernlicht-Host
 rm -rf "$out"
 mkdir -p "$out"
 cp target/x86_64-pc-windows-gnu/release/fernlicht-host.exe "$out/Fernlicht-Host.exe"
+launcher() {
+    printf '@echo off\r\nstart "" "%%~dp0Fernlicht-Host.exe" --level %s\r\n' "$2" > "$out/Fernlicht-Host-$1.cmd"
+}
+launcher Qualitaet quality
+launcher Sparsam saving
+launcher Ultrasparsam ultra
+launcher Extrem-sparsam extreme
 cp target/ffmpeg/fernlicht-ffmpeg.exe "$out/"
 # What ffmpeg's licence asks for: its text, and all it takes to build the same.
 mkdir "$out/ffmpeg-Lizenz"
@@ -41,10 +48,39 @@ Uhr öffnet das Fenster wieder. "Beenden" beendet ihn.
 Controller brauchen einmal "Controller-Treiber installieren". Danach in der App
 neu verbinden.
 
-Auflösung, Bildrate und Datenrate stellt man in der App ein, während das Bild läuft.
-Mehr Bilder pro Sekunde, als der Monitor am PC anzeigt, gibt es nicht. Reicht das
-Netz einmal nicht, wird das Bild von selbst gröber, damit es flüssig bleibt, und
+Auflösung, Bildrate und Datenverbrauch stellt man in der App ein, während das Bild
+läuft. Mehr Bilder pro Sekunde, als der Monitor am PC anzeigt, gibt es nicht. Reicht
+das Netz einmal nicht, wird das Bild von selbst gröber, damit es flüssig bleibt, und
 danach wieder schärfer.
+
+Beim Datenverbrauch gibt es fünf Stufen:
+
+    Qualität         Schärfere Bewegung, mehr Daten
+    Ausgewogen       Die Mitte
+    Sparsam          Weniger Daten, bewegte Details werden weicher
+    Ultrasparsam     Für unterwegs: höchstens 30 Bilder pro Sekunde, gröber
+    Extrem sparsam   So wenig wie möglich: höchstens 20 Bilder, deutlich gröber
+
+Steht der Datenverbrauch in der App auf "Automatisch", muss man nichts tun. Der Host
+prüft laufend, was die Verbindung schafft, und wechselt selbst die Stufe, ohne dass
+das Bild stehen bleibt. Im Mobilfunk und am Hotspot eines Handys nimmt er höchstens
+"Ultrasparsam". Will das Gerät Daten sparen (Datensparmodus am Mac, Datensparen bei
+Android), nimmt er "Extrem sparsam". Das braucht den mitgelieferten NVIDIA-Encoder.
+Bei anderen Grafikkarten wählt man die Stufe in der App selbst, dann setzt das Bild
+beim Wechsel kurz aus. Dort und bei einer festen Stufe passt sich nur noch die
+Bildschärfe an die Verbindung an.
+
+Eine Stufe oder Datenrate, die in der App gewählt ist, hat Vorrang. Für ältere Apps
+ohne diese Auswahl lässt sich die Stufe am PC festlegen: den Host mit "Beenden"
+schließen und eine der Dateien Fernlicht-Host-....cmd starten. Dauerhaft, auch mit
+"Mit Windows starten", geht es in %APPDATA%\superremote\srhost.conf mit einer dieser
+Zeilen. Fehlt die Datei, einfach anlegen. Der Standard ist "level = auto".
+
+    level = quality
+    level = balanced
+    level = saving
+    level = ultra
+    level = extreme
 
 Grafikkarte: Der Host erkennt sie und benutzt ihren Video-Encoder (NVIDIA NVENC,
 AMD AMF, Intel Quick Sync). Welcher läuft, steht im Fenster. Steht dort

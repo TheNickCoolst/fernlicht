@@ -26,7 +26,9 @@ mod ways;
 pub mod wire;
 
 pub use buffer::{BufferPool, PooledBuf};
-pub use config::TransportConfig;
+pub use config::{
+    mtu_candidates, recommended_mtu, TransportConfig, IPV6_SAFE_MTU, LAN_MTU, MTU_CANDIDATES,
+};
 pub use crypto::CryptoCipher;
 pub use fec::{SrFecDecoder, SrFecEncoder};
 pub use lane::Lane;
@@ -44,7 +46,10 @@ pub use stages::{
 };
 use ways::Task;
 pub use ways::{Finder, Move, Way, Ways};
-pub use wire::{Header, Kind, FLAG_KEYFRAME, FLAG_LAST, HEADER_LEN, MAGIC, VERSION};
+pub use wire::{
+    CompactHeader, Header, Kind, COMPACT_HEADER_LEN, COMPACT_MAGIC, FLAG_KEYFRAME, FLAG_LAST,
+    HEADER_LEN, MAGIC, VERSION,
+};
 
 /// Assumed until the first pong. On the long side, because a guess that is too
 /// short gives frames up before a resent packet can cross a VPN or the internet.
@@ -515,6 +520,10 @@ pub struct TransportSender {
     /// How often the way had changed when that began.
     moves: u32,
     loss_permille: u16,
+    /// See [`TransportSender::be_sparing`].
+    sparing: bool,
+    /// See [`TransportSender::repeat_sound_after`].
+    sound_apart: u32,
 }
 
 /// Sealed datagrams of the latest frames, for resending.
@@ -571,6 +580,8 @@ impl TransportSender {
             least_rtt: Least::new(10_000_000),
             moves: 0,
             loss_permille: 0,
+            sparing: false,
+            sound_apart: sound::APART,
         }
     }
     fn time_us(&self) -> u64 {
@@ -585,6 +596,12 @@ impl TransportSender {
     /// neither.
     pub fn guard_against(&mut self, loss_permille: u16) {
         self.loss_permille = loss_permille;
+    }
+
+    /// Whether data is scarce. Then few losses are no reason to send more: a picture
+    /// may come late now and then, and the sound may have a gap.
+    pub fn be_sparing(&mut self, on: bool) {
+        self.sparing = on;
     }
 
     /// Send a video frame (fragments, FEC, pacer).
@@ -659,7 +676,7 @@ impl TransportSender {
         }
         let mut parity = Vec::new();
         if self.loss_permille > 0 {
-            for p in parity::encode(data, frag_payload, self.loss_permille) {
+            for p in parity::encode(data, frag_payload, self.loss_permille, self.sparing) {
                 let index = p.index(frag_count.into()) as u16;
                 parity.push(seal(
                     wire::Kind::VideoParity,
@@ -706,6 +723,13 @@ impl TransportSender {
         Ok(sent_bytes)
     }
 
+    /// Where sound goes out twice, send a packet again together with the one that
+    /// comes `others` after it: two as long as each holds 10 ms, fewer if they are
+    /// longer.
+    pub fn repeat_sound_after(&mut self, others: u32) {
+        self.sound_apart = others;
+    }
+
     /// Send an audio packet.
     pub fn send_audio(&mut self, now_us: u64, seq: u32, pts_us: u64, data: &[u8]) -> Result<()> {
         let cfg = &self.shared.cfg;
@@ -741,20 +765,21 @@ impl TransportSender {
             s.send_cipher.seal(&mut buf, len)
         }?;
         buf.truncate(new_len);
-        self.shared.send(&buf);
         self.pacer.refill(now_us);
-        self.pacer.consume(new_len);
         let mut sent = self
             .shared
             .sound_sent
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if self.loss_permille >= sound::TWICE_FROM {
-            if let Some(earlier) = sent.get(seq.wrapping_sub(sound::APART)) {
+        if self.loss_permille >= sound::twice_from(self.sparing) {
+            // First, for the listener may give it up as soon as the next one is here.
+            if let Some(earlier) = sent.get(seq.wrapping_sub(self.sound_apart)) {
                 self.shared.send(earlier);
                 self.pacer.consume(earlier.len());
             }
         }
+        self.shared.send(&buf);
+        self.pacer.consume(new_len);
         sent.keep(seq, buf);
         Ok(())
     }
@@ -894,9 +919,15 @@ impl TransportSender {
         self.drain_cmds(now_us);
         // control RTO
         let mut to_retransmit: Vec<Vec<u8>> = Vec::new();
+        // Not before the confirmation can be here, or every message would go out
+        // more than once on a long way, and most often where there is a jam.
+        let way = match self.pongs {
+            0 => 0,
+            _ => self.shared.rtt_us.load(Ordering::Relaxed).min(500_000) * 5 / 4 + 10_000,
+        };
         {
             let mut ctrl = self.control.lock().unwrap_or_else(|e| e.into_inner());
-            let rto = ctrl.rto_us;
+            let rto = ctrl.rto_us.max(way);
             let maxr = self.shared.cfg.max_control_retries;
             ctrl.in_flight.retain(|_, (dg, sent, retries)| {
                 if now_us.saturating_sub(*sent) < rto && !moved {
@@ -1078,6 +1109,8 @@ fn recv_loop(shared: Arc<Shared>) {
     let (mut coming, mut coming_us, mut woke_us) = (0u32, 0, 0);
     let mut input_last_seq: u32 = 0;
     let mut input_seen: Vec<u32> = Vec::with_capacity(64);
+    // The latest control messages, by their own number and that of the datagram.
+    let mut control_seen: VecDeque<(u32, u32)> = VecDeque::new();
     let mut peer_closed = false;
 
     while shared.running.load(Ordering::SeqCst) {
@@ -1262,13 +1295,20 @@ fn recv_loop(shared: Arc<Shared>) {
                     wire::Kind::Control => {
                         let payload_start = wire::HEADER_LEN;
                         let payload_end = payload_start + h.payload_len as usize;
-                        if payload_end <= plain_len {
+                        // The same datagram comes again if the confirmation was late
+                        // or lost. That confirms it again, but nobody meant it twice.
+                        let new = !control_seen.contains(&(h.frame_id, h.seq));
+                        if new && payload_end <= plain_len {
                             let mut pb = shared.pool.checkout(h.payload_len as usize + 1);
                             pb.clear();
                             pb.extend_from_slice(&packet[payload_start..payload_end]);
                             let mut eq = shared.events.lock().unwrap_or_else(|e| e.into_inner());
                             if eq.len() < shared.cfg.max_event_queue {
                                 eq.push_back(TransportEvent::Control(pb));
+                                if control_seen.len() >= 2 * shared.cfg.control_window {
+                                    control_seen.pop_front();
+                                }
+                                control_seen.push_back((h.frame_id, h.seq));
                             }
                         }
                         // ack
@@ -1825,6 +1865,78 @@ mod coverage_tests {
         t.shutdown();
     }
 
+    /// A packet that is nothing but its header and `text`.
+    fn packet(kind: Kind, seq: u32, number: u32, text: &[u8]) -> Vec<u8> {
+        let mut buf = vec![0u8; HEADER_LEN];
+        Header {
+            kind,
+            flags: 0,
+            seq,
+            frame_id: number,
+            pts_us: 0,
+            frag_index: 0,
+            frag_count: 1,
+            payload_len: text.len() as u16,
+            aux: 0,
+        }
+        .encode(&mut buf);
+        buf.extend_from_slice(text);
+        buf
+    }
+
+    /// How many packets of that `kind` went out.
+    fn sent_of(sock: &ScriptedSocket, kind: Kind) -> usize {
+        let sent = sock.sent.lock().unwrap();
+        let of = |p: &&Vec<u8>| Header::decode(p).is_some_and(|h| h.kind == kind);
+        sent.iter().filter(of).count()
+    }
+
+    #[test]
+    fn a_repeated_control_message_is_handed_over_once() {
+        let sock = Arc::new(ScriptedSocket::new());
+        let cfg = TransportConfig {
+            control_window: 4,
+            ..TransportConfig::default()
+        };
+        let t = Transport::from_socket(sock.clone(), cfg, Stages::default(), None).unwrap();
+        let key = |n: u32| packet(Kind::Control, 10 + n, n, b"key");
+        // Its confirmation did not get back in time. Another one says the same, and
+        // after some more of them the first one is still not new.
+        for n in [0, 0, 0, 1, 2, 3, 4, 0] {
+            sock.push(key(n));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let events = t.poll_events();
+        let of = |e: &&TransportEvent| matches!(e, TransportEvent::Control(c) if c[..] == *b"key");
+        assert_eq!(events.iter().filter(of).count(), 5);
+        assert_eq!(sent_of(&sock, Kind::Ack), 8, "each of them is confirmed");
+        t.shutdown();
+    }
+
+    #[test]
+    fn a_control_message_is_not_repeated_before_it_can_be_confirmed() {
+        let sock = Arc::new(ScriptedSocket::new());
+        let cfg = TransportConfig::default();
+        let short = cfg.control_rto_ms * 1000;
+        let mut t = Transport::from_socket(sock.clone(), cfg, Stages::default(), None).unwrap();
+        // The answer to a ping from the very beginning: a long way.
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        sock.push(packet(Kind::Pong, 1, 0, b""));
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        t.sender().poll(1).unwrap();
+        let way = t.rtt_us();
+        assert!((150_000..5_000_000).contains(&way), "{way}");
+        let confirmed = way.min(500_000) * 5 / 4;
+        t.sender().send_control(1, b"once").unwrap();
+        for now in [short + 1, confirmed] {
+            t.sender().poll(now).unwrap();
+        }
+        assert_eq!(sent_of(&sock, Kind::Control), 1);
+        t.sender().poll(confirmed + 10_001).unwrap();
+        assert_eq!(sent_of(&sock, Kind::Control), 2, "it must have been lost");
+        t.shutdown();
+    }
+
     #[test]
     fn recv_reassembles_video_frame() {
         let sock = Arc::new(ScriptedSocket::new());
@@ -2325,8 +2437,18 @@ mod coverage_tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(send(0, 0..3), [0, 1, 2]);
-        assert_eq!(send(5, 3..6), [3, 1, 4, 2, 5, 3]);
+        assert_eq!(send(5, 3..6), [1, 3, 2, 4, 3, 5]);
         assert_eq!(send(0, 6..8), [6, 7]);
+        t.sender().repeat_sound_after(1);
+        t.sender().guard_against(5);
+        t.sender().send_audio(0, 8, 0, b"la").unwrap();
+        t.sender().be_sparing(true);
+        t.sender().send_audio(0, 9, 0, b"la").unwrap();
+        t.sender().guard_against(20);
+        t.sender().send_audio(0, 10, 0, b"la").unwrap();
+        let sent = sock.sent.lock().unwrap();
+        let sent = sent.iter().map(|p| Header::decode(p).unwrap().frame_id);
+        assert_eq!(sent.collect::<Vec<_>>(), [7, 8, 9, 9, 10]);
     }
 
     #[test]

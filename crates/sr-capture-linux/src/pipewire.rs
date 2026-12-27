@@ -638,6 +638,7 @@ fn descriptor_to_frame(
         size: sr_core::Resolution::new(width, height),
         format: sr_core::PixelFormat::Bgra8,
         damage,
+        move_rects: smallvec::SmallVec::new(),
         surface,
         cursor: None,
     })

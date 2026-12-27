@@ -1,9 +1,10 @@
 //! Host audio path: `sr-audio` capture -> Opus encode -> `sr-transport`.
 //!
 //! One dedicated thread blocks in [`AudioCapturer::next_frame`] with a short
-//! timeout (so shutdown is bounded and there is no busy loop), encodes each
-//! PCM chunk to Opus with [`sr_audio::OpusEncoder`] and sends it through the
-//! [`SharedTransport`]. Static/DTX frames produce no packet.
+//! timeout (so shutdown is bounded and there is no busy loop), encodes the PCM
+//! chunks to Opus with [`sr_audio::OpusEncoder`], several for one packet where
+//! data is precious, and sends that through the [`SharedTransport`]. Static/DTX
+//! frames produce no packet.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -11,7 +12,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use sr_audio::OpusEncoder;
-use sr_core::{AudioCapturer, AudioConfig, Error, Result};
+use sr_core::{AudioCapturer, AudioConfig, AudioFrame, Error, Result};
 
 use crate::stats::Stats;
 use crate::transport::SharedTransport;
@@ -86,10 +87,18 @@ pub fn run_audio_loop(
     let mut seq: u32 = 0;
     let most_kbps = encoder.bitrate_bps() as u32 / 1000;
     let mut kbps = most_kbps;
+    let chunk = cfg.bytes_per_chunk();
+    // What the next packet will hold, and when that was heard.
+    let (mut pcm, mut pts_us) = (Vec::new(), 0);
     while !stop.load(Ordering::Acquire) {
         let frame = match capturer.next_frame(timeout) {
             Ok(Some(f)) => f,
-            Ok(None) | Err(Error::Timeout) => continue,
+            Ok(None) | Err(Error::Timeout) => {
+                // Nothing plays any more. The little that is left would only be in
+                // front of what comes next.
+                pcm.clear();
+                continue;
+            }
             Err(e) => {
                 log::warn!("audio capture stopped: {e}");
                 break;
@@ -98,12 +107,41 @@ pub fn run_audio_loop(
         if stop.load(Ordering::Acquire) {
             break;
         }
+        if frame.sample_rate != cfg.sample_rate
+            || frame.channels != cfg.channels
+            || frame.data.len() < chunk
+        {
+            log::debug!(
+                "audio frame format mismatch: {} Hz {} ch, {} bytes (want {} Hz {} ch, {chunk})",
+                frame.sample_rate,
+                frame.channels,
+                frame.data.len(),
+                cfg.sample_rate,
+                cfg.channels
+            );
+            continue;
+        }
+        if pcm.is_empty() {
+            pts_us = frame.pts_us;
+            let ms = shared.sound_ms().max(cfg.frame_ms);
+            if ms != encoder.frame_ms() {
+                if let Err(e) = encoder.set_frame_ms(ms) {
+                    log::debug!("sound stays at {} ms: {e}", encoder.frame_ms());
+                }
+            }
+        }
+        pcm.extend_from_slice(&frame.data[..chunk]);
+        if pcm.len() < chunk * usize::from(encoder.frame_ms() / cfg.frame_ms) {
+            continue;
+        }
+        let whole = std::mem::take(&mut pcm).into();
+        let whole = AudioFrame::new(pts_us, cfg.sample_rate, cfg.channels, whole);
         let now = shared.sound_kbps(most_kbps);
         if now != kbps {
             kbps = now;
             encoder.set_bitrate(kbps as i32 * 1000);
         }
-        let bytes = match encoder.encode(&frame) {
+        let bytes = match encoder.encode(&whole) {
             Ok(Some(data)) if !data.is_empty() => data,
             Ok(_) => continue, // DTX / silence
             Err(e) => {
@@ -111,17 +149,7 @@ pub fn run_audio_loop(
                 continue;
             }
         };
-        if frame.sample_rate != cfg.sample_rate || frame.channels != cfg.channels {
-            log::debug!(
-                "audio frame format mismatch: {} Hz {} ch (want {} Hz {} ch)",
-                frame.sample_rate,
-                frame.channels,
-                cfg.sample_rate,
-                cfg.channels
-            );
-            continue;
-        }
-        match shared.send_audio(seq, frame.pts_us, &bytes) {
+        match shared.send_audio(seq, pts_us, &bytes) {
             Ok(()) => {
                 seq = seq.wrapping_add(1);
                 stats.record_audio_packet(bytes.len() as u32);

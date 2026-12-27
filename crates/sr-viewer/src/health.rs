@@ -19,6 +19,10 @@ pub fn summary(health: &Health, decoding_us: u64) -> String {
     if health.fine {
         parts.push("Schnellverbindung".to_string());
     }
+    if let Some((level, automatic)) = health.level {
+        let how = if automatic { " (automatisch)" } else { "" };
+        parts.push(format!("{}{how}", level.title()));
+    }
     if let Some(kbps) = health.limit_kbps {
         let most = comma(f64::from(kbps) / 1000.0);
         parts.push(format!("Netz schwach, höchstens {most} Mbit/s"));
@@ -57,6 +61,7 @@ mod tests {
     }
 
     use crate::session::Quality;
+    use sr_core::Level;
 
     #[test]
     fn numbers_are_written_the_german_way() {
@@ -90,6 +95,18 @@ mod tests {
             ..Health::default()
         };
         assert!(summary(&fine, 0).ends_with("0 verloren  ·  Schnellverbindung"));
+        for (level, shown) in [
+            ((Level::Ultra, true), "Ultrasparsam (automatisch)"),
+            ((Level::Extreme, false), "Extrem sparsam"),
+        ] {
+            let level = Some(level);
+            let health = Health {
+                level,
+                ..Health::default()
+            };
+            let shown = format!("0 verloren  ·  {shown}");
+            assert!(summary(&health, 0).ends_with(&shown), "{shown}");
+        }
         let hops = Health {
             hops: true,
             ..Health::default()

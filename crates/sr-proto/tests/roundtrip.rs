@@ -1,11 +1,11 @@
 //! Roundtrip and malformed-input tests for sr-proto.
 
-use sr_core::{Codec, GamepadState, InputEvent, MouseButton, TouchPhase};
+use sr_core::{Codec, GamepadState, InputEvent, Level, MouseButton, TouchPhase};
 use sr_proto::ack::ControlAck;
 use sr_proto::audio::AudioPacket;
 use sr_proto::control::{
     Capabilities, ControlMessage, DisplayInfo, Network, Pointer, PointerShape, Rect, StreamConfig,
-    MAX_POINTER_PART, MAX_POINTER_SIDE,
+    Thrift, MAX_POINTER_PART, MAX_POINTER_SIDE,
 };
 use sr_proto::cursor::{
     pack_pixels, rle_decode, rle_encode, unpack_pixels, CursorEncoding, CursorPosition,
@@ -372,6 +372,11 @@ fn control_messages_roundtrip() {
             display: (1920, 1080),
         }),
         ControlMessage::PointerShape(pointer_shape()),
+        ControlMessage::Thrift(Thrift {
+            number: 65_535,
+            level: Level::Extreme,
+            automatic: true,
+        }),
         ControlMessage::Goodbye { reason: 0 },
         ControlMessage::Damage {
             frame_id: 42,
@@ -397,6 +402,17 @@ fn control_messages_roundtrip() {
         let m2 = ControlMessage::decode(&buf[..n]).unwrap();
         assert_eq!(m, m2);
     }
+}
+
+#[test]
+fn a_level_that_does_not_exist_is_refused() {
+    let mut buf = [0u8; 16];
+    let n = ControlMessage::Thrift(Thrift::default())
+        .encode(&mut buf)
+        .unwrap();
+    assert!(ControlMessage::decode(&buf[..n]).is_ok());
+    buf[n - 2] = Level::ALL.len() as u8;
+    assert!(ControlMessage::decode(&buf[..n]).is_err());
 }
 
 #[test]

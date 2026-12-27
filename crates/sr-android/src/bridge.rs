@@ -19,7 +19,7 @@ use sr_viewer::health::summary;
 use sr_viewer::hosts::{self, Host, Row};
 use sr_viewer::sps::stream_info;
 use sr_viewer::trial::Trial;
-use sr_viewer::{keys, Controls, Media, Quality, Remote, Session, Sound};
+use sr_viewer::{keys, Controls, Cost, Media, Quality, Remote, Session, Sound};
 
 use crate::decoder::{Decoder, Refresh, Rhythm, Window};
 use crate::logcat;
@@ -44,6 +44,7 @@ struct App {
     ready: Mutex<Option<Session>>,
     live: Mutex<Option<Live>>,
     quality: Mutex<Quality>,
+    cost: Mutex<Cost>,
     /// The best format to ask for.
     codec: Mutex<Codec>,
     /// The number of the one that turned out not to work here, else 0.
@@ -239,7 +240,9 @@ extern "system" fn Java_de_fernlicht_client_Native_connect(
     app().busy.store(busy, Ordering::Release);
     let message = match result {
         Ok(session) => {
-            session.remote().set_quality(*lock(&app().quality));
+            let remote = session.remote();
+            remote.set_cost(*lock(&app().cost));
+            remote.set_quality(*lock(&app().quality));
             *lock(&app().ready) = Some(session);
             String::new()
         }
@@ -261,8 +264,8 @@ extern "system" fn Java_de_fernlicht_client_Native_lost(_: JNIEnv<'_>, _: JClass
     app().lost.load(Ordering::Acquire).into()
 }
 
-/// The picture the user wants, 0 where the host may choose. Applies to the
-/// running session and to later ones.
+/// The picture the user wants, 0 where the host may choose. A level of how much data
+/// to take is an `mbit` below that. Applies to the running session and to later ones.
 #[no_mangle]
 extern "system" fn Java_de_fernlicht_client_Native_quality(
     _: JNIEnv<'_>,
@@ -277,12 +280,23 @@ extern "system" fn Java_de_fernlicht_client_Native_quality(
         width: if height > 0 { 7680 } else { 0 },
         height,
         fps: fps.clamp(0, 240) as u8,
-        bitrate_kbps: mbit.clamp(0, 200) as u32 * 1000,
         ..Quality::default()
-    };
+    }
+    .taking(mbit);
     *lock(&app().quality) = quality;
     if let Some(live) = lock(&app().live).as_ref() {
         live.remote.set_quality(quality);
+    }
+}
+
+/// What the data costs that this device takes: 0 nothing, 1 there is only so much of
+/// it, 2 the user wants to save it. Applies to the running session and to later ones.
+#[no_mangle]
+extern "system" fn Java_de_fernlicht_client_Native_cost(_: JNIEnv<'_>, _: JClass<'_>, cost: jint) {
+    let cost = Cost::from_number(cost);
+    *lock(&app().cost) = cost;
+    if let Some(live) = lock(&app().live).as_ref() {
+        live.remote.set_cost(cost);
     }
 }
 

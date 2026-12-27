@@ -532,6 +532,22 @@ mod tests {
     }
 
     #[test]
+    fn packets_that_hold_more_take_hardly_a_stumble_and_not_much_delay() {
+        for (pieces, longest) in [(2, 35.0), (4, 55.0)] {
+            let q = PcmQueue::default();
+            // Up to now they came one by one, every 10 ms. From now on several of
+            // them come together with the last.
+            let late = |n: usize| match n {
+                0..1_000 => 0.0,
+                _ => (pieces - 1 - n % pieces) as f64 * 10.0 + (n / pieces % 3) as f64,
+            };
+            let (gaps, wait) = play(&q, 120, 50.0, 480, late);
+            assert!(gaps <= 2, "{pieces} at once: {gaps} gaps");
+            assert!(wait < longest, "{pieces} at once: {wait} ms");
+        }
+    }
+
+    #[test]
     fn a_pause_over_there_is_no_stumble() {
         let q = PcmQueue::default();
         let (gaps, before) = play(&q, 60, 0.0, 512, |_| 0.0);

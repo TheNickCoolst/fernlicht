@@ -408,6 +408,7 @@ impl Capturer for FakeCapturer {
             size: Resolution::new(width, height),
             format: PixelFormat::Bgra8,
             damage,
+            move_rects: SmallVec::new(),
             surface,
             cursor: None,
         }))
@@ -1947,6 +1948,7 @@ mod tests {
             size: Resolution::new(w, h),
             format: PixelFormat::Nv12,
             damage: SmallVec::new(),
+            move_rects: SmallVec::new(),
             surface,
             cursor: None,
         };
@@ -2005,6 +2007,7 @@ mod tests {
             size: Resolution::new(w, h),
             format: PixelFormat::P010,
             damage: SmallVec::new(),
+            move_rects: SmallVec::new(),
             surface,
             cursor: None,
         };
@@ -2466,6 +2469,7 @@ mod tests {
             size: Resolution::new(0, 48),
             format: PixelFormat::Bgra8,
             damage: SmallVec::new(),
+            move_rects: SmallVec::new(),
             surface,
             cursor: None,
         };
@@ -2551,6 +2555,7 @@ mod tests {
             size: Resolution::new(8, 8),
             format: PixelFormat::Bgra8,
             damage: SmallVec::new(),
+            move_rects: SmallVec::new(),
             surface: NativeSurface::Cpu(CpuFrame {
                 width: 8,
                 height: 8,

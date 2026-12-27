@@ -7,6 +7,8 @@ use sr_core::{AudioConfig, AudioFrame, Error, Result};
 /// Maximum samples per channel we accept from a config (security bound).
 const MAX_CHANNELS: u8 = 8;
 const MAX_SAMPLE_RATE: u32 = 192_000;
+/// Supported Opus packet durations in ms (longer packets slash header overhead).
+const SUPPORTED_FRAME_MS: [u8; 4] = [10, 20, 40, 60];
 
 /// Opus encoder wrapper.
 pub struct OpusEncoder {
@@ -136,6 +138,20 @@ impl OpusEncoder {
         self.config.frame_ms
     }
 
+    /// Set packet duration in ms (`10`, `20`, `40`, or `60`).
+    ///
+    /// Moving from 10 ms to 20 ms halves UDP/header packets per second; 40 ms
+    /// cuts packet-header overhead by 75%.
+    pub fn set_frame_ms(&mut self, ms: u8) -> Result<()> {
+        if !SUPPORTED_FRAME_MS.contains(&ms) {
+            return Err(Error::invalid_argument(format!(
+                "unsupported Opus frame_ms {ms} (expected 10, 20, 40, or 60)"
+            )));
+        }
+        self.config.frame_ms = ms;
+        Ok(())
+    }
+
     /// Configured bitrate in bits per second.
     pub fn bitrate_bps(&self) -> i32 {
         self.bitrate_bps
@@ -153,6 +169,8 @@ impl OpusEncoder {
 pub struct OpusDecoder {
     inner: PureDecoder,
     config: AudioConfig,
+    /// Samples per channel in the most recent packet (used for PLC/FEC).
+    last_samples: usize,
     // Reusable decode buffers.
     pcm: Vec<i16>,
     bytes: Vec<u8>,
@@ -177,9 +195,24 @@ impl OpusDecoder {
         Ok(Self {
             inner,
             config: config.clone(),
+            last_samples: config.frames_per_chunk(),
             pcm: Vec::with_capacity(capacity),
             bytes: Vec::with_capacity(capacity * 2),
         })
+    }
+
+    /// Duration of the last decoded packet in ms.
+    pub fn last_ms(&self) -> usize {
+        self.last_samples * 1000 / self.config.sample_rate as usize
+    }
+
+    /// Infer samples per channel from the packet header so streams can switch
+    /// seamlessly between 10, 20, 40, and 60 ms packets.
+    fn frames_in(&mut self, data: &[u8]) -> usize {
+        if let Ok(frames) = opus_pure::packet::samples(data, self.config.sample_rate as i32) {
+            self.last_samples = frames;
+        }
+        self.last_samples
     }
 
     /// Decode an Opus packet into an AudioFrame. Empty packet => PLC.
@@ -192,7 +225,7 @@ impl OpusDecoder {
         if data.len() > opus_pure::MAX_PACKET_BYTES {
             return Err(Error::invalid_argument("opus packet too large"));
         }
-        let fpc = self.config.frames_per_chunk();
+        let fpc = self.frames_in(data);
         let channels = self.config.channels as usize;
         self.pcm.clear();
         self.pcm.resize(fpc * channels, 0);
@@ -219,7 +252,7 @@ impl OpusDecoder {
         if data.len() > opus_pure::MAX_PACKET_BYTES {
             return Err(Error::invalid_argument("opus packet too large"));
         }
-        let fpc = self.config.frames_per_chunk();
+        let fpc = self.frames_in(data);
         let channels = self.config.channels as usize;
         self.pcm.clear();
         self.pcm.resize(fpc * channels, 0);
@@ -247,7 +280,7 @@ impl OpusDecoder {
         if packet.len() > opus_pure::MAX_PACKET_BYTES {
             return Err(Error::invalid_argument("opus packet too large"));
         }
-        let fpc = self.config.frames_per_chunk();
+        let fpc = self.last_samples;
         let channels = self.config.channels as usize;
         self.pcm.clear();
         self.pcm.resize(fpc * channels, 0);
@@ -416,6 +449,38 @@ mod tests {
     fn encoder_frame_ms() {
         let e = OpusEncoder::new(&cfg(), 64_000).unwrap();
         assert_eq!(e.frame_ms(), 10);
+    }
+
+    #[test]
+    fn dynamic_frame_ms_roundtrips_and_reduces_packet_rate() {
+        check_frame_durations(64_000, [10, 20, 40, 60, 10]);
+        check_frame_durations(32_000, [10, 40, 20, 60, 10]);
+    }
+
+    fn check_frame_durations(bitrate: i32, durations: [u8; 5]) {
+        let mut e = OpusEncoder::new(&cfg(), bitrate).unwrap();
+        let mut d = OpusDecoder::new(&cfg()).unwrap();
+        assert!(e.set_frame_ms(30).is_err());
+        let mut at = 0usize;
+        for ms in durations {
+            e.set_frame_ms(ms).unwrap();
+            let samples = 48 * usize::from(ms);
+            let mut bytes = Vec::with_capacity(samples * 4);
+            for k in 0..samples {
+                let t = (at + k) as f32 / 48_000.0;
+                let v = ((t * 440.0 * std::f32::consts::TAU).sin() * 8_000.0) as i16;
+                bytes.extend_from_slice(&v.to_le_bytes());
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            at += samples;
+            let frame = AudioFrame::new(0, 48_000, 2, Bytes::from(bytes));
+            let pkt = e.encode(&frame).unwrap().unwrap();
+            let out = d.decode(&pkt).unwrap();
+            assert_eq!(out.frames(), samples, "{ms} ms");
+            assert_eq!(d.last_ms(), usize::from(ms));
+            // PLC uses the latest packet length too.
+            assert_eq!(d.decode(&[]).unwrap().frames(), samples);
+        }
     }
 
     #[test]

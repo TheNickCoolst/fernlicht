@@ -225,7 +225,7 @@ fn open_window(show_message: u32, own_ffmpeg: bool, hidden: bool) -> bool {
             let size = GetSystemMetrics(metric);
             LoadImageW(
                 program,
-                1 as *const u16, // the icon's number in the program file
+                std::ptr::without_provenance(1), // the icon's number in the program file
                 IMAGE_ICON,
                 size,
                 size,

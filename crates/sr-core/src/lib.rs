@@ -7,7 +7,7 @@
 //!
 //! ## Layout
 //!
-//! * [`types`]: [`Codec`], [`PixelFormat`], [`Rect`], [`Resolution`],
+//! * [`types`]: [`Codec`], [`Level`], [`PixelFormat`], [`Rect`], [`Resolution`],
 //!   [`CursorMode`], [`CursorShape`], [`CursorUpdate`].
 //! * [`surface`]: [`NativeSurface`] (GPU handle or CPU fallback), [`CpuFrame`],
 //!   [`Plane`], and the platform handle wrappers.
@@ -56,8 +56,9 @@ pub use input::{GamepadButton, GamepadState, InputEvent, MouseButton, Rumble, To
 pub use surface::{CpuFrame, NativeSurface, Plane};
 pub use traits::{AudioCapturer, AudioPlayer, Capturer, InputInjector, VideoDecoder, VideoEncoder};
 pub use types::{
-    Codec, ColorInfo, ColorPrimaries, ColorRange, CursorMode, CursorShape, CursorUpdate,
-    MatrixCoefficients, PermissionStatus, PixelFormat, Rect, Resolution, TransferFunction,
+    Codec, ColorInfo, ColorPrimaries, ColorRange, CursorMode, CursorShape, CursorUpdate, Level,
+    MatrixCoefficients, MoveRect, PermissionStatus, PixelFormat, Rect, Resolution,
+    TransferFunction,
 };
 
 #[cfg(target_os = "windows")]

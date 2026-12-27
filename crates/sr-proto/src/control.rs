@@ -1,6 +1,6 @@
 //! Control messages (reliable, ordered).
 
-use sr_core::Codec;
+use sr_core::{Codec, Level};
 
 use crate::error::{Error, Result};
 use crate::wire::{Reader, Writer};
@@ -20,6 +20,7 @@ const CTRL_DAMAGE: u8 = 11;
 const CTRL_NETWORK: u8 = 12;
 const CTRL_POINTER: u8 = 13;
 const CTRL_POINTER_SHAPE: u8 = 14;
+const CTRL_THRIFT: u8 = 15;
 
 /// Capability flags / codecs bitmask.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -294,6 +295,9 @@ pub enum ControlMessage {
     Pointer(Pointer),
     /// What a pointer looks like that a [`Pointer`] is about to name.
     PointerShape(PointerShape),
+    /// How much data the video may take, or does. Whoever does not know this
+    /// message ignores it.
+    Thrift(Thrift),
 }
 
 /// The host's mouse pointer.
@@ -364,6 +368,19 @@ pub struct Network {
     /// Of a thousand packets, so many get lost and should be made up for with
     /// parity. 0 if there are few, or if asking for them again is quick enough.
     pub loss_permille: u16,
+}
+
+/// How much data the video may take. A host answers with what it does, and again
+/// whenever that changes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Thrift {
+    /// Counts up, because messages may overtake each other.
+    pub number: u16,
+    /// From a client: the level it wants. From a host: the one it is at.
+    pub level: Level,
+    /// From a client: `level` is only the best one, and the host finds out by
+    /// itself what the network carries. From a host: that is how it chose `level`.
+    pub automatic: bool,
 }
 
 /// A damage rectangle.
@@ -490,6 +507,12 @@ impl ControlMessage {
                 }
                 w.slice(&s.data)?;
             }
+            ControlMessage::Thrift(t) => {
+                w.u8(CTRL_THRIFT)?;
+                w.u16(t.number)?;
+                w.u8(t.level as u8)?;
+                w.u8(t.automatic.into())?;
+            }
         }
         Ok(w.finish())
     }
@@ -607,6 +630,11 @@ impl ControlMessage {
                 }
                 ControlMessage::PointerShape(shape)
             }
+            CTRL_THRIFT => ControlMessage::Thrift(Thrift {
+                number: r.u16()?,
+                level: Level::from_number(r.u8()?).ok_or(Error::InvalidValue("level"))?,
+                automatic: r.u8()? != 0,
+            }),
             _ => return Err(Error::UnknownControl(tag)),
         };
         r.finish()?;

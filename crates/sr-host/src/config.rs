@@ -3,7 +3,7 @@
 use std::net::SocketAddr;
 
 use log::LevelFilter;
-use sr_core::Codec;
+use sr_core::{Codec, Level};
 
 use crate::ffmpeg::Setup;
 use crate::logger;
@@ -22,6 +22,9 @@ pub struct Config {
     /// Whether `bitrate_kbps` was chosen. Otherwise a client that leaves the
     /// choice to the host gets what suits the size and rate it asked for.
     pub bitrate_chosen: bool,
+    /// How much data the video may take while nobody chose a bitrate. Without it
+    /// the host finds out by itself what the network carries.
+    pub level: Option<Level>,
     /// Display index to capture.
     pub display: u32,
     /// Stream size override; `None` streams at the display size.
@@ -93,6 +96,7 @@ impl Default for Config {
             fps: 60,
             bitrate_kbps: 12_000,
             bitrate_chosen: false,
+            level: None,
             display: 0,
             size: None,
             native: false,
@@ -179,6 +183,16 @@ impl Config {
             "bitrate_kbps" => {
                 self.bitrate_kbps = parse_u32(value, key)?;
                 self.bitrate_chosen = true;
+            }
+            // The second name is from when there were only three of them.
+            "level" | "av1_profile" => {
+                self.level = match value.trim() {
+                    "auto" => None,
+                    name => Some(Level::parse(name).ok_or_else(|| {
+                        let names = Level::ALL.map(Level::as_str).join("|");
+                        format!("invalid level '{value}' (expected auto|{names})")
+                    })?),
+                };
             }
             "display" => self.display = parse_u32(value, key)?,
             "size" => {

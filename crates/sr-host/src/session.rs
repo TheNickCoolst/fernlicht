@@ -10,25 +10,25 @@ use std::time::{Duration, Instant};
 
 use sr_audio::{OpusEncoder, ToneCapturer};
 use sr_core::{
-    AudioConfig, CaptureConfig, CursorMode, EncoderConfig, Error, InputInjector, PixelFormat,
-    Result, DEFAULT_KEYFRAME_INTERVAL_MS,
+    AudioConfig, CaptureConfig, CursorMode, EncoderConfig, Error, InputInjector, Level,
+    PixelFormat, Result, DEFAULT_KEYFRAME_INTERVAL_MS,
 };
 use sr_crypto::SessionKeys;
 use sr_proto::control::{
-    ControlMessage, Network, StreamConfig, POINTER_APART, STOP_PLAIN, STOP_TAKEN_OVER,
+    ControlMessage, Network, StreamConfig, Thrift, POINTER_APART, STOP_PLAIN, STOP_TAKEN_OVER,
 };
-use sr_transport::{Lane, MovingPeer};
+use sr_transport::config::session_timeout;
+use sr_transport::{parity_share, Lane, MovingPeer};
 
 use crate::adaptive::{AdaptiveConfig, AdaptiveQuality, FeedbackSample, QualityCommand};
 use crate::audio::{spawn_audio, AudioHandle};
 use crate::config::Config;
 use crate::door::{Door, Knock};
-use crate::ffmpeg::FfmpegStream;
+use crate::ffmpeg::{DataRate, FfmpegStream};
+use crate::level::{allowance, Chooser, Shape};
 use crate::metrics::{self, CpuMeter};
 use crate::pattern::{PatternCapturer, PatternEncoder};
-use crate::pipeline::{
-    mono_us, spawn_pipeline, EncControl, NullLink, PipelineConfig, PipelineHandle,
-};
+use crate::pipeline::{spawn_pipeline, EncControl, NullLink, PipelineConfig, PipelineHandle};
 use crate::platform;
 use crate::pointer::Follower;
 use crate::resolution::{ResolutionPolicy, ResolutionPolicyConfig};
@@ -276,10 +276,19 @@ pub fn run_loopback(config: &Config, stop: &AtomicBool) -> Result<()> {
     }
 }
 
-/// A client sends a keepalive every second; this much silence means it is gone.
-/// Shorter than a client's attempt to connect, so that one that crashed gets
-/// back in at the first try.
+/// A client sends a keepalive every second. Release the session before the
+/// viewer gives up on it, including on paths with a longer silence allowance.
 const CLIENT_SILENCE_TIMEOUT: Duration = Duration::from_secs(6);
+
+/// A client that nothing has come from for this long is asked for a sign of life, this
+/// often, and after that time it is out of reach for now, see [`SharedTransport::hold`].
+const DOUBTFUL: Duration = Duration::from_millis(600);
+const ASK_EVERY: Duration = Duration::from_millis(100);
+const OUT_OF_REACH: Duration = Duration::from_millis(1_000);
+/// Back in reach, it gets no more than this in kbit/s until it has said what the line
+/// carries now, or for this long.
+const CAREFUL_KBPS: u32 = 1_500;
+const CAREFUL: Duration = Duration::from_millis(500);
 
 /// One session's running video source.
 struct Video {
@@ -316,7 +325,13 @@ fn start_video(
         let (width, height) = platform::capture_size(config);
         return Ok(Video {
             control: Arc::new(EncControl::new(config.bitrate_kbps, config.fps)),
-            ffmpeg: Some(FfmpegStream::spawn(&ffmpeg, limit, link, err_tx)?),
+            ffmpeg: Some(FfmpegStream::spawn(
+                &ffmpeg,
+                limit,
+                config.level.unwrap_or_default(),
+                link,
+                err_tx,
+            )?),
             pipeline: None,
             width,
             height,
@@ -345,7 +360,11 @@ fn start_video(
             width,
             height,
             fps,
-            bitrate_kbps: config.bitrate_kbps,
+            bitrate_kbps: if limit > 0 {
+                limit
+            } else {
+                config.bitrate_kbps
+            },
             low_latency: true,
             keyframe_interval_ms: if !source.test_pattern && source.encoder.caps().forced_keyframes
             {
@@ -380,6 +399,17 @@ fn start_video(
     })
 }
 
+/// What the video keeps to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Bounds {
+    /// What the network carries of its data rate, in kbit/s.
+    kbps: u32,
+    /// How much of that it makes use of.
+    level: Level,
+    /// What that level allows at the moment, see [`Chooser::most`].
+    most: u32,
+}
+
 /// The video of a session and what keeps its bitrate within the network's
 /// limits.
 struct Stream {
@@ -390,8 +420,8 @@ struct Stream {
     resolution: ResolutionPolicy,
     congestion: Congestion,
     started: Instant,
-    /// The most it may take at the moment.
-    kbps: u32,
+    /// What it keeps to at the moment.
+    bounds: Bounds,
     /// Since when the client should know what it gets, if it has not been told a
     /// second time.
     announced: Cell<Option<Instant>>,
@@ -415,41 +445,60 @@ fn worth_a_restart(kbps: u32, next: u32, most: u32, running: Duration) -> bool {
 impl Stream {
     /// Start with at most `limit` kbit/s; 0 for no limit but that of `config`.
     fn start(
-        config: Config,
+        mut config: Config,
         limit: u32,
         shared: &SharedTransport,
         stats: &Arc<Stats>,
     ) -> Result<Stream> {
         let (err_tx, errors) = sync_channel::<Error>(4);
-        let limit = if limit < config.bitrate_kbps {
-            limit
-        } else {
-            0
-        };
+        let usual = config.bitrate_kbps;
+        let limit = if limit < usual { limit } else { 0 };
+        // Stock FFmpeg cannot follow a live limit. On a narrow path give it
+        // the smaller budget before it encodes the first, largest picture.
+        if (1..=CAREFUL_KBPS).contains(&limit)
+            && config.ffmpeg_args.is_none()
+            && config
+                .ffmpeg_setup
+                .as_ref()
+                .is_some_and(|s| !s.takes_limits(config.codec))
+        {
+            config.bitrate_kbps = limit;
+        }
         let link = TransportLink::new(shared.clone());
         let video = start_video(&config, limit, link, stats, err_tx)?;
+        let starting = if limit > 0 && video.ffmpeg.as_ref().is_none_or(FfmpegStream::takes_limits)
+        {
+            limit
+        } else {
+            config.bitrate_kbps
+        };
+        config.bitrate_kbps = usual;
         log::info!(
             "video: {}x{} at {} fps, {} kbit/s",
             video.width,
             video.height,
             video.fps,
-            config.bitrate_kbps
+            starting
         );
         let now = Instant::now();
         let mut stream = Stream {
             resolution: resolution_policy_for_dims(&config, video.width, video.height),
             congestion: Congestion::new(config.bitrate_kbps, now),
             started: now,
-            kbps: config.bitrate_kbps,
+            bounds: Bounds {
+                kbps: starting,
+                level: config.level.unwrap_or_default(),
+                most: 0,
+            },
             config,
             video,
             errors,
             announced: Cell::new(None),
         };
-        if limit > 0 && stream.video.ffmpeg.is_some() && stream.takes_limits() {
-            stream.kbps = limit;
+        if stream.video.ffmpeg.is_none() {
+            stream.bounds.level = Level::Balanced;
         }
-        stream.fit_resolution(stream.config.bitrate_kbps);
+        stream.fit_resolution(stream.bounds.kbps);
         Ok(stream)
     }
 
@@ -478,7 +527,48 @@ impl Stream {
 
     /// For the host's own window.
     fn show(&self, size: sr_core::Resolution) {
-        status::update(|s| s.video = Some((size.width, size.height, self.video.fps, self.kbps)));
+        let (fps, kbps) = if self.is_leveled() {
+            let (shape, level) = (self.shape(), self.bounds.level);
+            let most = Some(shape.most(level)).filter(|&most| most > 0);
+            (shape.paced(level), most.unwrap_or(u32::MAX))
+        } else {
+            (self.video.fps, u32::MAX)
+        };
+        let kbps = kbps.min(self.bounds.kbps);
+        status::update(|s| s.video = Some((size.width, size.height, fps, kbps)));
+    }
+
+    /// What its pictures are made of.
+    fn shape(&self) -> Shape {
+        Shape {
+            width: self.video.width,
+            height: self.video.height,
+            fps: self.video.fps,
+            codec: self.config.codec,
+        }
+    }
+
+    /// Whether the level means anything. A chosen data rate says it all.
+    fn is_leveled(&self) -> bool {
+        !self.config.bitrate_chosen && self.config.ffmpeg_args.is_none()
+    }
+
+    fn level(&self) -> Option<Level> {
+        self.is_leveled().then_some(self.bounds.level)
+    }
+
+    /// How many pictures a second there may be.
+    fn fps(&self) -> u32 {
+        match self.level() {
+            Some(level) if self.takes_levels() => self.shape().paced(level),
+            _ => self.video.fps,
+        }
+    }
+
+    /// Whether another level takes no interruption, so that it is worth trying one.
+    fn takes_levels(&self) -> bool {
+        let ffmpeg = self.video.ffmpeg.as_ref();
+        self.is_leveled() && ffmpeg.is_some_and(FfmpegStream::takes_levels)
     }
 
     /// Tell the client what it gets.
@@ -556,35 +646,53 @@ impl Stream {
             .is_none_or(FfmpegStream::takes_limits)
     }
 
-    /// Go on with at most `kbps`, without an interruption if possible.
-    fn keep_to(mut self, kbps: u32, shared: &SharedTransport, stats: &Arc<Stats>) -> Result<Self> {
-        let (most, size) = (self.config.bitrate_kbps, self.size());
+    /// Go on within `to`, without an interruption if possible.
+    fn keep_to(mut self, to: Bounds, shared: &SharedTransport, stats: &Arc<Stats>) -> Result<Self> {
+        let (usual, size, before) = (self.config.bitrate_kbps, self.size(), self.bounds);
+        let same_level = to.level == before.level;
         match &self.video.ffmpeg {
             None => {
-                self.video.control.set_bitrate(kbps);
-                self.fit_resolution(kbps);
-                self.kbps = kbps;
+                let rate = DataRate {
+                    kbps: usual,
+                    spend: !self.is_leveled(),
+                    level: to.level,
+                };
+                let control = &self.video.control;
+                control.set_bitrate(to.kbps.min(rate.at_level(self.video.fps).kbps));
+                control.set_fps(rate.paced(self.video.fps));
+                self.fit_resolution(to.kbps);
+                self.bounds = to;
             }
-            Some(ffmpeg) if ffmpeg.set_limit(if kbps < most { kbps } else { 0 }) => {
-                self.kbps = kbps;
+            Some(ffmpeg) if ffmpeg.takes_levels() || (ffmpeg.takes_limits() && same_level) => {
+                let limits = [Some(to.kbps).filter(|&kbps| kbps < usual), Some(to.most)];
+                let limit = limits.into_iter().flatten().filter(|&kbps| kbps > 0).min();
+                ffmpeg.steer(limit.unwrap_or(0), to.level);
+                self.bounds = to;
             }
             // Arguments the user wrote stay as they are.
             Some(_) if self.config.ffmpeg_args.is_some() => return Ok(self),
-            Some(_) => {
-                if !worth_a_restart(self.kbps, kbps, most, self.started.elapsed()) {
+            Some(ffmpeg) => {
+                let running = self.started.elapsed();
+                if same_level && !worth_a_restart(before.kbps, to.kbps, usual, running) {
                     return Ok(self);
                 }
                 let mut settings = self.config.clone();
-                // A tighter ceiling must not turn automatic CQ/CRF into a
-                // request for higher quality when restarting a stock encoder.
-                settings.bitrate_kbps = kbps;
-                let old = (self.config.clone(), self.congestion.clone());
+                settings.level = Some(to.level);
+                if !ffmpeg.takes_limits() {
+                    // A tighter ceiling must not turn automatic CQ/CRF into a
+                    // request for higher quality when restarting a stock encoder.
+                    settings.bitrate_kbps = to.kbps;
+                }
+                let congestion = self.congestion.clone();
                 self = self.restart(settings, shared, stats)?;
                 // The bitrate to return to is still the one before.
-                (self.config, self.congestion) = old;
+                self.config.bitrate_kbps = usual;
+                self.congestion = congestion;
             }
         }
-        log::info!("network: video now at {} kbit/s at most", self.kbps);
+        if self.bounds.kbps != before.kbps {
+            log::info!("network: video now at {} kbit/s at most", self.bounds.kbps);
+        }
         if self.size() == size {
             self.show(size);
         } else {
@@ -595,8 +703,8 @@ impl Stream {
 
     /// Go on with `config`, or as before if that does not work.
     fn restart(self, config: Config, shared: &SharedTransport, stats: &Arc<Stats>) -> Result<Self> {
-        let limit = if self.kbps < self.config.bitrate_kbps {
-            self.kbps
+        let limit = if self.takes_limits() && self.bounds.kbps < self.config.bitrate_kbps {
+            self.bounds.kbps
         } else {
             0
         };
@@ -609,14 +717,75 @@ impl Stream {
     }
 }
 
-/// Protect the stream as `network` demands. Returns what is left for the video,
-/// in kbit/s, 0 without a limit.
-fn obey(network: &Network, shared: &SharedTransport) -> u32 {
+/// Protect the stream as `network` demands.
+fn obey(network: &Network, shared: &SharedTransport) {
+    shared.guard_against(network.loss_permille);
+    shared.limit_sound(network.limit_kbps);
+}
+
+/// What `network` leaves for `fps` pictures a second at `level`, in kbit/s: the parity
+/// has to fit in as well. 0 without a limit.
+fn left_for_video(network: &Network, fps: u32, level: Option<Level>) -> u32 {
     let (limit, loss) = (network.limit_kbps, network.loss_permille);
-    shared.guard_against(loss);
-    shared.limit_sound(limit);
-    // The parity has to fit in as well.
-    (f64::from(limit) * (1.0 - sr_transport::parity_share(limit, loss))) as u32
+    let sparing = level.is_some_and(|l| allowance(l).sparing);
+    (f64::from(limit) * (1.0 - parity_share(limit, fps, loss, sparing))) as u32
+}
+
+/// Reduce sound and packet headers as soon as the path is narrow, even while
+/// the video level is still settling. Older clients need 10 ms packets.
+fn sound_budget(level: Level, long_packets: bool, limit_kbps: u32) -> (u32, u8) {
+    let level = if (1..=2_000).contains(&limit_kbps) {
+        level.max(Level::Ultra)
+    } else {
+        level
+    };
+    let a = allowance(level);
+    (a.sound_kbps, if long_packets { a.sound_ms } else { 10 })
+}
+
+fn keep_rest_to(
+    level: Option<Level>,
+    long_packets: bool,
+    network: Option<Network>,
+    shared: &SharedTransport,
+) {
+    let level = level.unwrap_or(Level::Quality);
+    let (kbps, ms) = sound_budget(level, long_packets, network.map_or(0, |n| n.limit_kbps));
+    shared.bound_sound(kbps, ms);
+    shared.be_sparing(allowance(level).sparing);
+}
+
+/// Keeps the client informed about the level.
+#[derive(Debug, Default)]
+struct LevelNews {
+    number: u16,
+    /// What it was told last.
+    said: Option<(Level, bool)>,
+    /// When that was, if it has not been told a second time.
+    at: Option<Instant>,
+}
+
+impl LevelNews {
+    /// Tell the client the `level` and whether it was found out, if it does not know
+    /// that yet or may have `missed` it.
+    fn tell(&mut self, level: Option<(Level, bool)>, missed: bool, shared: &SharedTransport) {
+        let new = level != self.said;
+        // Messages can overtake each other.
+        let again = self.at.is_some_and(|at| at.elapsed() >= REMIND_AFTER);
+        if !(new || missed || again) {
+            return;
+        }
+        self.said = level;
+        self.at = new.then(Instant::now);
+        if let Some((level, automatic)) = level {
+            self.number = self.number.wrapping_add(1);
+            shared.send_control(&ControlMessage::Thrift(Thrift {
+                number: self.number,
+                level,
+                automatic,
+            }));
+        }
+    }
 }
 
 /// How long a session waits for the client to say what it would like. Clients
@@ -674,11 +843,24 @@ fn run_session(
         }
     }
 
-    let settings = tuned(config, &wish.unwrap_or_default());
+    let mut settings = tuned(config, &wish.unwrap_or_default());
+    let shape = Shape {
+        width: platform::capture_size(&settings).0,
+        height: platform::capture_size(&settings).1,
+        fps: settings.fps,
+        codec: settings.codec,
+    };
+    let asked = handler.take_thrift();
+    let mut chooser = Chooser::new(config.level, asked, true, shape, Instant::now());
+    settings.level = Some(chooser.level());
+    let mut level_news = LevelNews::default();
     // What the client says about the network. Older ones say nothing: with them,
     // lost frames are the only sign that it is too much for it.
     let mut network = handler.take_network();
-    let limit = network.map_or(0, |n| obey(&n, &shared));
+    let limit = network.map_or(0, |n| {
+        obey(&n, &shared);
+        left_for_video(&n, shape.paced(chooser.level()), Some(chooser.level()))
+    });
     let mut stream = match Stream::start(settings, limit, &shared, &stats) {
         Ok(stream) => stream,
         Err(e) => {
@@ -691,6 +873,7 @@ fn run_session(
     stream.announce(&shared);
     let mut pointer = Follower::new(handler.hand());
     pointer.adapt(&stream.config, &shared);
+    keep_rest_to(stream.level(), chooser.is_asked(), network, &shared);
     let audio = if config.audio {
         start_session_audio(&shared, config, &stats)
     } else {
@@ -700,11 +883,17 @@ fn run_session(
     let mut meter = CpuMeter::new();
     let mut last_print = Instant::now();
     let mut fatal: Option<Error> = None;
-    let mut last_heard = Instant::now();
+    // When the client was asked for a sign of life last, and whether it is out of reach.
+    let (mut asked_at, mut held) = (Instant::now(), false);
+    // When it came back, until it says what the line carries.
+    let mut resumed: Option<Instant> = None;
     let mut requests_seen = handler.signals().keyframe_requests;
     let (mut looked, mut sent) = (Instant::now(), shared.video_sent());
     let mut used_kbps = u32::MAX;
-    let mut limit = limit;
+    // What the level allows, looked at once a second.
+    let mut most = 0;
+    // The level in the host's own window.
+    let mut shown = None;
     let mut given_up = shared.given_up();
     // Whether the client is still there, and why the session ends all the same.
     let mut there = true;
@@ -717,7 +906,8 @@ fn run_session(
         }
         match stream.errors.try_recv() {
             Ok(e) => {
-                let own = tuned(config, &Wish::default());
+                let mut own = tuned(config, &Wish::default());
+                own.level = Some(chooser.level());
                 if !stream.differs_from(&own) {
                     fatal = Some(e);
                     break;
@@ -735,7 +925,6 @@ fn run_session(
             Err(TryRecvError::Disconnected) => break,
         }
         for event in shared.poll_events() {
-            last_heard = Instant::now();
             handler.handle(event, &mut *injector, &stream.video.control);
             if handler.signals().stop.is_some() {
                 break;
@@ -746,15 +935,38 @@ fn run_session(
             break;
         }
 
-        if last_heard.elapsed() >= CLIENT_SILENCE_TIMEOUT {
+        // Pongs and acknowledgements are handled on the receive thread and
+        // never turn into input or control events.
+        let silence = shared.silence();
+        if silence >= CLIENT_SILENCE_TIMEOUT
+            && silence >= session_timeout(CLIENT_SILENCE_TIMEOUT, shared.rtt_us())
+        {
             log::info!("client went silent: ending session");
             there = false;
             break;
         }
+        if silence >= DOUBTFUL && asked_at.elapsed() >= ASK_EVERY {
+            asked_at = Instant::now();
+            shared.ask();
+        }
+        let mut back = false;
+        if (silence >= OUT_OF_REACH) != held {
+            held = !held;
+            shared.hold(held);
+            if held {
+                log::info!("client out of reach: nothing is sent until it is back");
+            } else {
+                back = true;
+                stream.video.control.request_keyframe();
+                chooser.resume();
+                resumed = Some(Instant::now());
+            }
+        }
 
         let mut next = None;
         if let Some(wish) = handler.take_wish() {
-            let settings = tuned(config, &wish);
+            let mut settings = tuned(config, &wish);
+            settings.level = Some(chooser.level());
             if stream.differs_from(&settings) {
                 next = Some(settings);
             } else {
@@ -770,7 +982,10 @@ fn run_session(
             stream.video.control.request_keyframe();
         }
         if let Some(ffmpeg) = &stream.video.ffmpeg {
-            if stream.video.control.take_keyframe() {
+            // It begins with one, and until that is there, the client asks again and
+            // again. Each of them is by far larger than any other picture.
+            let needless = !ffmpeg.has_begun() || shared.keyframe_is_news();
+            if stream.video.control.take_keyframe() && (back || !needless) {
                 ffmpeg.request_keyframe();
             }
         }
@@ -782,7 +997,9 @@ fn run_session(
                 stream.congestion.on_loss(Instant::now());
             }
         }
-        if looked.elapsed() >= Duration::from_secs(1) {
+        let look = looked.elapsed() >= Duration::from_secs(1);
+        let (mut used, mut missed) = (None, false);
+        if look {
             looked = Instant::now();
             let now = shared.video_sent();
             let (pictures, bytes) = (now.0.wrapping_sub(sent.0), now.1 - sent.1);
@@ -791,10 +1008,12 @@ fn run_session(
                 // As if there were as many pictures as there may be: that is
                 // what a limit applies to.
                 let each = bytes / 125 / u64::from(pictures);
-                used_kbps = (each * u64::from(stream.video.fps)) as u32;
+                used_kbps = (each * u64::from(stream.fps())) as u32;
+                used = Some(used_kbps);
             }
             let before = std::mem::replace(&mut given_up, shared.given_up());
-            stream.remind(&shared, given_up != before);
+            missed = given_up != before;
+            stream.remind(&shared, missed);
         }
         if let Some(settings) = next {
             stream = match stream.restart(settings, &shared, &stats) {
@@ -805,26 +1024,58 @@ fn run_session(
             pointer.adapt(&stream.config, &shared);
         }
         if let Some(news) = handler.take_network() {
-            limit = obey(&news, &shared);
+            obey(&news, &shared);
             network = Some(news);
+            resumed = None;
         }
         let _ = stream.congestion.poll(Instant::now(), used_kbps);
         let kbps = stream.within(match network {
             None => stream.congestion.current(),
-            // It begins with a low limit, just to be careful. That is not worth
-            // an interruption.
-            Some(n) if n.number == 0 && !stream.takes_limits() => 0,
-            Some(_) => limit,
+            // Avoid restarting a stock encoder for the usual startup probe.
+            Some(n) if n.number == 0 && n.limit_kbps > CAREFUL_KBPS && !stream.takes_limits() => 0,
+            Some(n) => left_for_video(&n, stream.fps(), stream.level()),
         });
-        if kbps != stream.kbps {
-            stream = match stream.keep_to(kbps, &shared, &stats) {
+        // It may be another line by now, and the first picture is a large one.
+        let kbps = match resumed.filter(|at| at.elapsed() < CAREFUL) {
+            Some(_) if stream.takes_limits() => kbps.min(CAREFUL_KBPS),
+            _ => kbps,
+        };
+        let now = Instant::now();
+        chooser.adapt(stream.takes_levels(), stream.shape(), now);
+        if let Some(asked) = handler.take_thrift() {
+            chooser.ask(asked, now);
+            level_news.said = None; // it waits for an answer
+        }
+        if look {
+            let limited = kbps < stream.config.bitrate_kbps;
+            chooser.look(if limited { kbps } else { 0 }, used, now);
+        }
+        let mut to = Bounds {
+            kbps,
+            ..stream.bounds
+        };
+        if stream.is_leveled() {
+            if look || chooser.level() != to.level {
+                most = chooser.most(now);
+            }
+            (to.level, to.most) = (chooser.level(), most);
+        }
+        if to != stream.bounds {
+            stream = match stream.keep_to(to, &shared, &stats) {
                 Ok(stream) => stream,
                 Err(e) => return give_up(e, &shared, audio),
             };
         }
+        let level = stream.is_leveled().then(|| chooser.told());
+        keep_rest_to(level.map(|l| l.0), chooser.is_asked(), network, &shared);
+        if level != shown {
+            shown = level;
+            status::update(|s| s.level = level);
+        }
+        level_news.tell(level.filter(|_| chooser.is_asked()), missed, &shared);
 
         // While the picture stands still, nobody else repeats what got lost.
-        shared.poll(mono_us());
+        shared.poll();
         // Received-packet records are drained so the queue never fills.
         let _ = shared.take_feedback();
 
@@ -1148,7 +1399,7 @@ where
                 s.phase = Phase::Waiting;
                 s.key = key.clone().unwrap_or_default();
                 s.client.clear();
-                s.video = None;
+                (s.video, s.level) = (None, None);
             });
             let Some(client) = accept_client(&sock, &door, stop)? else {
                 // Told to stop, or to look for encoders again.
@@ -1294,6 +1545,15 @@ mod tests {
         cfg.min_resolution_height = 540;
         let p = resolution_policy_for(&cfg);
         assert!(p.ladder().iter().all(|r| r.height >= 540));
+    }
+
+    #[test]
+    fn narrow_links_cut_audio_before_the_video_level_changes() {
+        assert_eq!(sound_budget(Level::Balanced, true, 1_500), (64, 20));
+        assert_eq!(sound_budget(Level::Quality, false, 2_000), (64, 10));
+        assert_eq!(sound_budget(Level::Extreme, true, 800), (32, 40));
+        assert_eq!(sound_budget(Level::Balanced, true, 0), (512, 10));
+        assert_eq!(sound_budget(Level::Saving, true, 4_000), (96, 20));
     }
 
     #[test]

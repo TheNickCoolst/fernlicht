@@ -3,6 +3,8 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
+use sr_core::Level;
+
 /// Where the host is.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum Phase {
@@ -28,6 +30,8 @@ pub struct Status {
     pub client: String,
     /// Size, rate and bitrate of the running video.
     pub video: Option<(u32, u32, u32, u32)>,
+    /// How much data it takes, and whether the host found that out by itself.
+    pub level: Option<(Level, bool)>,
     /// ffmpeg's encoder and whether it runs on the graphics card.
     pub encoder: Option<(&'static str, bool)>,
     /// Why there would be no picture.

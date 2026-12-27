@@ -577,6 +577,7 @@ impl Backend for X11Backend {
                 size: Resolution::new(self.capture_w as u32, self.capture_h as u32),
                 format: PixelFormat::Bgra8,
                 damage,
+                move_rects: SmallVec::new(),
                 surface,
                 cursor,
             };

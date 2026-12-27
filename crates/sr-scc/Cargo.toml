@@ -1,0 +1,9 @@
+[package]
+name = "sr-scc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Lossless Screen Content Codec: MoveRect copy, scroll detection, 16x16 tile cache, alpha-mask sprite cache"
+
+[dependencies]
+sr-core = { path = "../sr-core" }

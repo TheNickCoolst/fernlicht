@@ -62,7 +62,7 @@ impl sr_core::traits::AudioPlayer for CpalAudioPlayer {
         if frame.channels == 0 {
             return Err(Error::invalid_argument("audio frame channels zero"));
         }
-        if frame.data.len() % 2 != 0 {
+        if !frame.data.len().is_multiple_of(2) {
             return Err(Error::invalid_argument("audio frame has odd byte length"));
         }
         Ok(())

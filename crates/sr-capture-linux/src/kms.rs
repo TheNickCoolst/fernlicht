@@ -249,6 +249,7 @@ impl KmsBackend {
             size: Resolution::new(width, height),
             format: PixelFormat::Bgra8,
             damage,
+            move_rects: SmallVec::new(),
             surface,
             cursor,
         };

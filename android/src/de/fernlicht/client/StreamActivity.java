@@ -6,6 +6,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.graphics.Color;
+import android.net.ConnectivityManager;
 import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.Bundle;
@@ -180,11 +181,22 @@ public final class StreamActivity extends Activity implements SurfaceHolder.Call
         status.setVisibility(message.isEmpty() ? View.GONE : View.VISIBLE);
     }
 
-    /** Once a second: the numbers, and whether the PC is still there. */
+    /** Tells the native side what data costs, for as long as there is a network at all. */
+    private void tellCost() {
+        ConnectivityManager network = getSystemService(ConnectivityManager.class);
+        if (network == null || network.getActiveNetwork() == null) return;
+        boolean save = network.getRestrictBackgroundStatus()
+                == ConnectivityManager.RESTRICT_BACKGROUND_STATUS_ENABLED;
+        // Mobile data, or the hotspot of another phone.
+        Native.cost(!network.isActiveNetworkMetered() ? 0 : save ? 2 : 1);
+    }
+
+    /** Once a second: the network, the numbers, and whether the PC is still there. */
     private final Runnable watch = new Runnable() {
         @Override
         public void run() {
             screen.postDelayed(this, 1000);
+            tellCost();
             StreamMenu.rememberRefused(settings);
             String[] health = Native.health().split("\t", 2);
             if (health.length < 2 || !playing) return;
@@ -292,6 +304,7 @@ public final class StreamActivity extends Activity implements SurfaceHolder.Call
         boolean known = false;
         long lostAt = 0;
         while (true) {
+            tellCost();
             String message = Native.connect(name, address, key, take);
             take = false;
             if (message.isEmpty()) {

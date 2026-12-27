@@ -107,6 +107,89 @@ impl std::fmt::Display for Codec {
     }
 }
 
+/// How much data the video may take. Each level takes less than the one before it,
+/// and shows less while something moves.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Level {
+    /// More detail in what moves.
+    Quality,
+    /// Detail and data in balance.
+    #[default]
+    Balanced,
+    /// What moves is softer.
+    Saving,
+    /// For the road: half the pictures, and coarser ones.
+    Ultra,
+    /// As little as it takes to still see what is going on.
+    Extreme,
+}
+
+impl Level {
+    /// All of them, the best one first.
+    pub const ALL: [Level; 5] = [
+        Level::Quality,
+        Level::Balanced,
+        Level::Saving,
+        Level::Ultra,
+        Level::Extreme,
+    ];
+
+    /// Short lowercase name, stable for logs and config files.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Level::Quality => "quality",
+            Level::Balanced => "balanced",
+            Level::Saving => "saving",
+            Level::Ultra => "ultra",
+            Level::Extreme => "extreme",
+        }
+    }
+
+    /// The name that people read.
+    pub fn title(self) -> &'static str {
+        match self {
+            Level::Quality => "Qualität",
+            Level::Balanced => "Ausgewogen",
+            Level::Saving => "Sparsam",
+            Level::Ultra => "Ultrasparsam",
+            Level::Extreme => "Extrem sparsam",
+        }
+    }
+
+    /// The level that [`Level::as_str`] calls so.
+    ///
+    /// ```
+    /// use sr_core::Level;
+    /// assert_eq!(Level::parse("ultra"), Some(Level::Ultra));
+    /// assert_eq!(Level::parse("nope"), None);
+    /// ```
+    pub fn parse(name: &str) -> Option<Level> {
+        Level::ALL.into_iter().find(|l| l.as_str() == name)
+    }
+
+    /// The level with this number, as in `level as u8`.
+    pub fn from_number(number: u8) -> Option<Level> {
+        Level::ALL.get(usize::from(number)).copied()
+    }
+
+    /// The next better one.
+    ///
+    /// ```
+    /// use sr_core::Level;
+    /// assert_eq!(Level::Extreme.better(), Some(Level::Ultra));
+    /// assert_eq!(Level::Quality.better(), None);
+    /// ```
+    pub fn better(self) -> Option<Level> {
+        (self as u8).checked_sub(1).and_then(Level::from_number)
+    }
+}
+
+impl std::fmt::Display for Level {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Pixel format of a frame surface or CPU buffer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum PixelFormat {
@@ -290,6 +373,59 @@ impl Rect {
     #[inline]
     pub fn clamp_to(&self, bounds: &Rect) -> Rect {
         self.intersect(bounds)
+    }
+}
+
+/// A region copied verbatim from the previous frame (for example DXGI
+/// `GetFrameMoveRects` during scrolling or window drags).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct MoveRect {
+    /// Source left edge in pixels.
+    pub src_x: u32,
+    /// Source top edge in pixels.
+    pub src_y: u32,
+    /// Destination left edge in pixels.
+    pub dst_x: u32,
+    /// Destination top edge in pixels.
+    pub dst_y: u32,
+    /// Copy width in pixels.
+    pub width: u32,
+    /// Copy height in pixels.
+    pub height: u32,
+}
+
+impl MoveRect {
+    /// Create a move rectangle.
+    pub const fn new(
+        src_x: u32,
+        src_y: u32,
+        dst_x: u32,
+        dst_y: u32,
+        width: u32,
+        height: u32,
+    ) -> Self {
+        MoveRect {
+            src_x,
+            src_y,
+            dst_x,
+            dst_y,
+            width,
+            height,
+        }
+    }
+
+    /// True when either dimension is zero or source equals destination.
+    #[inline]
+    pub const fn is_noop(&self) -> bool {
+        self.width == 0
+            || self.height == 0
+            || (self.src_x == self.dst_x && self.src_y == self.dst_y)
+    }
+
+    /// Destination rectangle in pixels.
+    #[inline]
+    pub const fn dst_rect(&self) -> Rect {
+        Rect::new(self.dst_x, self.dst_y, self.width, self.height)
     }
 }
 
@@ -582,6 +718,19 @@ mod tests {
             assert_eq!(Codec::from_number(c as u8), Some(c));
         }
         assert_eq!(Codec::from_number(3), None);
+    }
+
+    #[test]
+    fn each_level_takes_less_than_the_one_before() {
+        for (number, level) in Level::ALL.into_iter().enumerate() {
+            assert_eq!(level as usize, number);
+            assert_eq!(Level::from_number(number as u8), Some(level));
+            assert_eq!(Level::parse(level.as_str()), Some(level));
+        }
+        assert_eq!(Level::from_number(5), None);
+        assert_eq!(Level::Saving.better(), Some(Level::Balanced));
+        // The one that takes less wins.
+        assert_eq!(Level::Quality.max(Level::Ultra), Level::Ultra);
     }
 
     #[test]

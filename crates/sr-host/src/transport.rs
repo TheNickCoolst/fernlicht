@@ -11,12 +11,12 @@
 //! it knows the key, `session` puts the `sr-crypto` ciphers into them. FEC is
 //! enabled when `config.fec` is true.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use sr_core::{Error, InputEvent, InputInjector, Result};
-use sr_proto::control::{ControlMessage, Network, MAX_POINTER_PART};
+use sr_proto::control::{ControlMessage, Network, Thrift, MAX_POINTER_PART};
 use sr_proto::input::InputPacket;
 use sr_transport::{
     FeedbackRecord, SrFecDecoder, SrFecEncoder, Stages, Transport, TransportConfig, TransportEvent,
@@ -24,7 +24,7 @@ use sr_transport::{
 };
 
 use crate::config::Config;
-use crate::pipeline::{mono_us, EncControl, VideoLink};
+use crate::pipeline::{EncControl, VideoLink};
 use crate::pointer::Hand;
 use crate::tuning::Wish;
 
@@ -52,6 +52,16 @@ pub fn host_stages(config: &Config) -> Stages {
 
 /// Below this, music suffers.
 const LEAST_SOUND_KBPS: u32 = 48;
+/// How much sound a packet holds unless something else is asked for, in ms.
+const SOUND_MS: u8 = 10;
+
+/// Video and sound go out, or not at all, or not before the next keyframe.
+const OPEN: u8 = 0;
+const HELD: u8 = 1;
+const UNTIL_KEYFRAME: u8 = 2;
+
+/// How much later than the round trip says a packet of the client may come.
+const JITTER: Duration = Duration::from_millis(50);
 
 /// So long a client gets to confirm that it has heard of the end of its session.
 const FAREWELL: Duration = Duration::from_millis(150);
@@ -71,6 +81,13 @@ pub struct SharedTransport {
     video_bytes: Arc<AtomicU64>,
     /// See [`SharedTransport::limit_sound`].
     video_limit: Arc<AtomicU32>,
+    /// See [`SharedTransport::bound_sound`].
+    sound_most: Arc<AtomicU32>,
+    sound_ms: Arc<AtomicU8>,
+    /// See [`SharedTransport::be_sparing`].
+    sparing: Arc<AtomicBool>,
+    /// See [`SharedTransport::hold`].
+    held: Arc<AtomicU8>,
 }
 
 /// So many messages may be on their way at once if they can wait. That is half of
@@ -87,6 +104,10 @@ impl SharedTransport {
             last_keyframe: Arc::default(),
             video_bytes: Arc::new(AtomicU64::new(0)),
             video_limit: Arc::new(AtomicU32::new(0)),
+            sound_most: Arc::new(AtomicU32::new(u32::MAX)),
+            sound_ms: Arc::new(AtomicU8::new(SOUND_MS)),
+            sparing: Arc::default(),
+            held: Arc::new(AtomicU8::new(OPEN)),
         }
     }
 
@@ -110,6 +131,13 @@ impl SharedTransport {
     pub(crate) fn keyframe_in_flight(&self, frame: u32) -> bool {
         self.last_keyframe()
             .is_some_and(|(id, sent)| keyframe_covers(frame, id, sent.elapsed(), self.rtt_us()))
+    }
+
+    /// Whether a keyframe went out so recently that what the client says now was
+    /// said before it could notice.
+    pub(crate) fn keyframe_is_news(&self) -> bool {
+        self.last_keyframe()
+            .is_some_and(|(_, sent)| is_news(sent.elapsed(), self.rtt_us()))
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Option<Transport>> {
@@ -145,11 +173,44 @@ impl SharedTransport {
         }
     }
 
+    /// How long nothing at all has come from the client.
+    pub fn silence(&self) -> Duration {
+        self.lock()
+            .as_ref()
+            .map_or(Duration::ZERO, Transport::silence)
+    }
+
+    /// Ask the client for a sign of life. It answers at once.
+    pub fn ask(&self) {
+        if let Some(t) = self.lock().as_mut() {
+            let now = t.now_us();
+            t.sender().ask(now);
+        }
+    }
+
+    /// While the client is out of reach, send neither video nor sound. All of it would
+    /// wait somewhere on the way, in front of the pictures that count when the client is
+    /// back, and count as mobile data all the same. Then it goes on with the next
+    /// keyframe.
+    pub fn hold(&self, hold: bool) {
+        let state = if hold { HELD } else { UNTIL_KEYFRAME };
+        self.held.store(state, Ordering::Relaxed);
+    }
+
     /// Send so much parity that the client can do without `loss_permille` of a
     /// thousand packets.
     pub fn guard_against(&self, loss_permille: u16) {
         if let Some(t) = self.lock().as_mut() {
             t.sender().guard_against(loss_permille);
+        }
+    }
+
+    /// Whether data is scarce, so that few losses are no reason to send more.
+    pub fn be_sparing(&self, on: bool) {
+        if self.sparing.swap(on, Ordering::Relaxed) != on {
+            if let Some(t) = self.lock().as_mut() {
+                t.sender().be_sparing(on);
+            }
         }
     }
 
@@ -159,8 +220,26 @@ impl SharedTransport {
         self.video_limit.store(video_kbps, Ordering::Relaxed);
     }
 
+    /// The sound should never take more than `kbps`, whatever the network carries,
+    /// and come in packets of `ms`: 10, or 20, 40 or 60 to save their headers.
+    pub fn bound_sound(&self, kbps: u32, ms: u8) {
+        self.sound_most.store(kbps, Ordering::Relaxed);
+        if self.sound_ms.swap(ms, Ordering::Relaxed) != ms {
+            if let Some(t) = self.lock().as_mut() {
+                t.sender()
+                    .repeat_sound_after(if ms > SOUND_MS { 1 } else { 2 });
+            }
+        }
+    }
+
+    /// How much sound goes into the next packet, in ms.
+    pub fn sound_ms(&self) -> u8 {
+        self.sound_ms.load(Ordering::Relaxed)
+    }
+
     /// How much sound there may be of `most` kbit/s.
     pub fn sound_kbps(&self, most: u32) -> u32 {
+        let most = most.min(self.sound_most.load(Ordering::Relaxed));
         match self.video_limit.load(Ordering::Relaxed) {
             0 => most,
             video => most.min((video / 12).max(LEAST_SOUND_KBPS)),
@@ -168,11 +247,23 @@ impl SharedTransport {
     }
 
     fn send_frame(&self, frame: &sr_core::EncodedFrame) -> Result<()> {
+        match self.held.load(Ordering::Relaxed) {
+            HELD => return Ok(()),
+            UNTIL_KEYFRAME if !frame.keyframe => return Ok(()),
+            UNTIL_KEYFRAME => {
+                // Unless it has become silent again right now.
+                let (from, to) = (UNTIL_KEYFRAME, OPEN);
+                let _ = self
+                    .held
+                    .compare_exchange(from, to, Ordering::Relaxed, Ordering::Relaxed);
+            }
+            _ => {}
+        }
         let mut guard = self.lock();
         let transport = guard
             .as_mut()
             .ok_or_else(|| Error::invalid_state("transport is shut down"))?;
-        let now = mono_us();
+        let now = transport.now_us();
         self.video_bytes
             .fetch_add(frame.data.len() as u64, Ordering::Relaxed);
         let number = self.next_frame.fetch_add(1, Ordering::Relaxed);
@@ -192,19 +283,26 @@ impl SharedTransport {
     }
 
     /// Do what is due: repeat what got lost, ask how long the way takes.
-    pub(crate) fn poll(&self, now_us: u64) {
+    pub(crate) fn poll(&self) {
         if let Some(t) = self.lock().as_mut() {
-            let _ = t.sender().poll(now_us);
+            // Ping timestamps and receive times must share the same origin,
+            // including when a new viewer connects to a long-running host.
+            let now = t.now_us();
+            let _ = t.sender().poll(now);
         }
     }
 
     /// Send one encoded audio packet. Returns false when the transport is gone.
     pub fn send_audio(&self, seq: u32, pts_us: u64, data: &[u8]) -> Result<()> {
+        if self.held.load(Ordering::Relaxed) == HELD {
+            return Ok(());
+        }
         let mut guard = self.lock();
         let transport = guard
             .as_mut()
             .ok_or_else(|| Error::invalid_state("transport is shut down"))?;
-        transport.sender().send_audio(mono_us(), seq, pts_us, data)
+        let now = transport.now_us();
+        transport.sender().send_audio(now, seq, pts_us, data)
     }
 
     /// Tell the client that the session is over, and why, see
@@ -218,12 +316,18 @@ impl SharedTransport {
     pub fn farewell(&self, reason: u8) {
         self.send_stop(reason);
         let start = Instant::now();
+        let mut again = true;
         while start.elapsed() < FAREWELL {
             let on_its_way = |t: &mut Transport| t.sender().control_in_flight() > 0;
             if !self.lock().as_mut().is_some_and(on_its_way) {
                 break;
             }
-            self.poll(mono_us());
+            // On a long way there is no time to wait and see whether it was lost.
+            if again && start.elapsed() >= FAREWELL / 2 {
+                again = false;
+                self.send_stop(reason);
+            }
+            self.poll();
             std::thread::sleep(Duration::from_millis(3));
         }
     }
@@ -235,7 +339,10 @@ impl SharedTransport {
         let sent = message
             .encode(&mut buf)
             .map(|n| match self.lock().as_mut() {
-                Some(t) => t.sender().send_control(mono_us(), &buf[..n]).is_ok(),
+                Some(t) => {
+                    let now = t.now_us();
+                    t.sender().send_control(now, &buf[..n]).is_ok()
+                }
                 None => false,
             });
         sent.unwrap_or(false)
@@ -282,8 +389,8 @@ impl VideoLink for TransportLink {
         self.shared.send_frame(frame)
     }
 
-    fn poll(&mut self, now_us: u64) {
-        self.shared.poll(now_us);
+    fn poll(&mut self, _now_us: u64) {
+        self.shared.poll();
     }
 }
 
@@ -328,6 +435,9 @@ pub struct EventHandler {
     network: Option<Network>,
     /// Number of the latest [`Network`] message.
     network_number: Option<u16>,
+    thrift: Option<Thrift>,
+    /// And of the latest [`Thrift`] message.
+    thrift_number: Option<u16>,
     hand: Arc<Hand>,
     signals: SessionSignals,
 }
@@ -362,6 +472,11 @@ impl EventHandler {
     /// News from the client about the network since the last call.
     pub fn take_network(&mut self) -> Option<Network> {
         self.network.take()
+    }
+
+    /// How much data the client says that the video may take, since the last call.
+    pub fn take_thrift(&mut self) -> Option<Thrift> {
+        self.thrift.take()
     }
 
     /// Handle one transport event.
@@ -464,6 +579,13 @@ impl EventHandler {
                     self.network = Some(network);
                 }
             }
+            ControlMessage::Thrift(thrift) => {
+                let newer = |n: u16| (thrift.number.wrapping_sub(n) as i16) > 0;
+                if self.thrift_number.is_none_or(newer) {
+                    self.thrift_number = Some(thrift.number);
+                    self.thrift = Some(thrift);
+                }
+            }
             ControlMessage::StreamStop { .. } => {
                 self.signals.stop.get_or_insert(StopReason::ClientStop);
             }
@@ -487,6 +609,10 @@ impl EventHandler {
 fn keyframe_covers(lost: u32, sent: u32, age: Duration, rtt_us: u64) -> bool {
     let grace = Duration::from_micros(rtt_us.saturating_mul(2).clamp(250_000, 1_000_000));
     sent.wrapping_sub(lost) as i32 > 0 && age < grace
+}
+
+fn is_news(age: Duration, rtt_us: u64) -> bool {
+    age < Duration::from_micros(rtt_us.min(1_000_000)) + JITTER
 }
 
 #[cfg(test)]
@@ -519,6 +645,17 @@ mod tests {
         assert!(!keyframe_covers(9, 10, ms(250), 1_000));
         assert!(keyframe_covers(9, 10, ms(300), 200_000));
         assert!(!keyframe_covers(9, 10, ms(1_000), u64::MAX));
+    }
+
+    #[test]
+    fn who_cannot_know_of_a_keyframe_yet_asks_in_vain() {
+        let ms = Duration::from_millis;
+        assert!(is_news(ms(30), 0));
+        assert!(is_news(ms(180), 150_000));
+        // It asks again after 200 ms, or one and a half round trips.
+        assert!(!is_news(ms(200), 25_000));
+        assert!(!is_news(ms(450), 300_000));
+        assert!(!is_news(ms(1_100), u64::MAX));
     }
 
     #[test]

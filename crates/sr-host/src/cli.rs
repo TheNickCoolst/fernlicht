@@ -17,6 +17,10 @@ OPTIONS:
     --codec <h264|hevc|av1>  preferred codec (default h264)
     --fps <1..=240>          maximum capture/encode fps (default 60)
     --bitrate <kbps>         starting bitrate (default 12000)
+    --level <name>           how much data the video may take: quality, balanced,
+                             saving, ultra or extreme (the least). auto (default)
+                             keeps finding out what the network carries. A choice
+                             in the client or an explicit bitrate takes precedence
     --display <index>        display to capture (default 0)
     --size <WxH|native>      fit the stream into this box, keeping the display's
                              aspect ratio (default: display size). native sends
@@ -32,7 +36,7 @@ OPTIONS:
     --version                print version and exit
     --help                   print this help and exit
 
-Config file keys: listen, codec, fps, bitrate_kbps, display, size, key, view_only,
+Config file keys: listen, codec, fps, bitrate_kbps, level, display, size, key, view_only,
 ffmpeg, ffmpeg_args, test_pattern, stats,
 log_level, audio, audio_bitrate_kbps, fec, wifi_first, max_mtu, idle_timeout_s, keepalive_ms,
 pattern_fps, pattern_width, pattern_height, pattern_static,
@@ -64,6 +68,7 @@ fn value_flag_key(name: &str) -> Option<&'static str> {
         "--codec" => Some("codec"),
         "--fps" => Some("fps"),
         "--bitrate" => Some("bitrate_kbps"),
+        "--level" | "--av1-profile" => Some("level"),
         "--display" => Some("display"),
         "--size" => Some("size"),
         "--key" => Some("key"),
@@ -226,15 +231,32 @@ mod tests {
     }
 
     #[test]
+    fn a_level_does_not_request_a_fixed_rate() {
+        use sr_core::Level;
+        assert_eq!(Config::default().level, None);
+        let levels = Level::ALL.map(|l| (l.as_str(), Some(l)));
+        for (name, level) in [("auto", None)].into_iter().chain(levels) {
+            // The second one is its name from when there were only three.
+            for flag in ["--level", "--av1-profile"] {
+                let out = parse_args([flag, name]).unwrap();
+                let Outcome::Run { config, .. } = out else {
+                    panic!()
+                };
+                assert_eq!(config.level, level);
+                assert!(!config.bitrate_chosen);
+            }
+        }
+        assert!(parse_args(["--level=unknown"]).is_err());
+    }
+
+    #[test]
     fn config_file_yields_to_cli() {
         let dir = std::env::temp_dir().join(format!("srhost-cli-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("srhost.conf");
-        std::fs::write(
-            &path,
-            "fps = 25\nbitrate_kbps = 4000\ncodec = av1\nmystery = 1\n",
-        )
-        .unwrap();
+        let text =
+            "fps = 25\nbitrate_kbps = 4000\ncodec = av1\nav1_profile = saving\nmystery = 1\n";
+        std::fs::write(&path, text).unwrap();
         let out = parse_args([
             "--config".to_string(),
             path.display().to_string(),
@@ -248,6 +270,7 @@ mod tests {
         assert_eq!(config.fps, 50);
         assert_eq!(config.bitrate_kbps, 4000);
         assert_eq!(config.codec, Codec::Av1);
+        assert_eq!(config.level, Some(sr_core::Level::Saving));
         assert_eq!(warnings.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }

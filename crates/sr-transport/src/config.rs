@@ -1,8 +1,53 @@
 //! Transport configuration.
 
+use std::time::Duration;
+
 use sr_core::Result;
 
 use crate::wire::HEADER_LEN;
+
+/// Round trip at which a correction can take several frames to reach the viewer.
+pub const SLOW_FEEDBACK_US: u64 = 80_000;
+
+/// Let an established stream survive a brief tunnel outage. Media is paused
+/// while unreachable, and a goodbye still ends the session immediately.
+pub fn session_timeout(normal: Duration, rtt_us: u64) -> Duration {
+    if rtt_us >= SLOW_FEEDBACK_US {
+        normal * 2
+    } else {
+        normal
+    }
+}
+
+/// Conservative UDP payload size for standard IPv4 Ethernet LAN links
+/// (1500 Ethernet − 20 IPv4 − 8 UDP − 20 optional tunnel margin = 1452).
+pub const LAN_MTU: usize = 1452;
+/// Minimum guaranteed IPv6 UDP payload without fragmentation (1280 − 40 − 8).
+pub const IPV6_SAFE_MTU: usize = 1232;
+/// Ordered DPLPMTUD probe ladder, largest first.
+pub const MTU_CANDIDATES: &[usize] = &[LAN_MTU, 1420, 1400, 1280, IPV6_SAFE_MTU, 1200];
+
+/// Choose a safe initial UDP payload MTU without exceeding path guarantees.
+///
+/// Direct LAN IPv4 can probe up to [`LAN_MTU`] (cutting packet count and header
+/// overhead ~17–21% vs `1200`); routed IPv6 falls back to [`IPV6_SAFE_MTU`].
+pub fn recommended_mtu(local_lan: bool, ipv6: bool) -> usize {
+    if ipv6 {
+        IPV6_SAFE_MTU
+    } else if local_lan {
+        LAN_MTU
+    } else {
+        1200
+    }
+}
+
+/// Candidate probe sizes in descending order bounded by `max_mtu`.
+pub fn mtu_candidates(max_mtu: usize) -> impl Iterator<Item = usize> {
+    MTU_CANDIDATES
+        .iter()
+        .copied()
+        .filter(move |&m| m <= max_mtu)
+}
 
 /// Tunables for one [`crate::Transport`] session.
 #[derive(Debug, Clone)]
@@ -152,6 +197,17 @@ mod tests {
     #[test]
     fn default_is_valid() {
         assert!(TransportConfig::default().validate(16).is_ok());
+        assert_eq!(recommended_mtu(true, false), LAN_MTU);
+        assert_eq!(recommended_mtu(false, false), 1200);
+        assert_eq!(recommended_mtu(true, true), IPV6_SAFE_MTU);
+        let ladder: Vec<_> = mtu_candidates(1420).collect();
+        assert_eq!(ladder, [1420, 1400, 1280, IPV6_SAFE_MTU, 1200]);
+        assert!(TransportConfig {
+            mtu: LAN_MTU,
+            ..TransportConfig::default()
+        }
+        .validate(16)
+        .is_ok());
     }
 
     #[test]

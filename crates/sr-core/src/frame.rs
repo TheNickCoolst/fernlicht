@@ -6,7 +6,7 @@ use bytes::Bytes;
 use smallvec::SmallVec;
 
 use crate::surface::NativeSurface;
-use crate::types::{Codec, CursorUpdate, PixelFormat, Rect, Resolution};
+use crate::types::{Codec, CursorUpdate, MoveRect, PixelFormat, Rect, Resolution};
 
 /// A frame produced by a [`Capturer`](crate::Capturer).
 ///
@@ -29,6 +29,10 @@ pub struct CapturedFrame {
     /// covering the whole frame is also valid and makes `damaged_area()`
     /// return `Some(full_area)` instead of `None`.
     pub damage: SmallVec<[Rect; 4]>,
+    /// Regions copied verbatim from the previous frame (e.g. DXGI
+    /// `GetFrameMoveRects` for scrolling or window drags). Empty when the
+    /// capturer does not report move rects.
+    pub move_rects: SmallVec<[MoveRect; 4]>,
     /// The frame pixels.
     pub surface: NativeSurface,
     /// Cursor state at capture time, when the host sends the cursor separately.
@@ -53,6 +57,7 @@ impl CapturedFrame {
             size,
             format,
             damage: SmallVec::new(),
+            move_rects: SmallVec::new(),
             surface,
             cursor: None,
         }

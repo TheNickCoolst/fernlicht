@@ -2360,6 +2360,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "sr-scc"
+version = "0.1.0"
+dependencies = [
+ "sr-core",
+]
+
+[[package]]
 name = "sr-testkit"
 version = "0.1.0"
 dependencies = [

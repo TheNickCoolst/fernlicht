@@ -15,6 +15,8 @@ mod gui;
 mod journal;
 #[cfg(target_os = "macos")]
 mod media;
+#[allow(dead_code)]
+mod upscale;
 
 // Placeholders from the first draft that the app does not use.
 #[cfg(target_os = "macos")]

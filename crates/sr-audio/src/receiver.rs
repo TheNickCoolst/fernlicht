@@ -7,10 +7,12 @@ use sr_core::{AudioConfig, Result};
 use crate::opus::OpusDecoder;
 use crate::pcm::PcmQueue;
 
-/// Packets that may overtake a missing one before it is given up.
-const REORDER: usize = 2;
-/// Longer gaps are a pause of the host, not a loss.
-const MAX_CONCEALED: u32 = 5;
+/// So much later sound may overtake a missing packet before it is given up, in ms.
+const PATIENCE_MS: usize = 20;
+/// Longer gaps are a pause of the host, not a loss, in ms.
+const MAX_CONCEALED_MS: usize = 50;
+/// Stereo samples in 10 ms.
+const PIECE: usize = 960;
 
 /// Puts packets in order, decodes them and conceals losses.
 pub struct AudioReceiver {
@@ -53,7 +55,8 @@ impl AudioReceiver {
         }
         self.waiting.insert(seq, data.to_vec());
         self.drain();
-        while self.waiting.len() > REORDER {
+        // A long packet is needed at once: the sound breaks off without it.
+        while self.waiting.len() > PATIENCE_MS / self.decoder.last_ms().max(1) {
             self.conceal();
             self.drain();
         }
@@ -74,7 +77,8 @@ impl AudioReceiver {
         let (Some(next), Some(&seq)) = (self.next, self.waiting.keys().next()) else {
             return;
         };
-        for _ in 0..seq.wrapping_sub(next).min(MAX_CONCEALED) {
+        let most = (MAX_CONCEALED_MS / self.decoder.last_ms().max(1)).max(1) as u32;
+        for _ in 0..seq.wrapping_sub(next).min(most) {
             self.play(&[]);
             self.concealed += 1;
         }
@@ -83,14 +87,13 @@ impl AudioReceiver {
 
     fn play(&mut self, data: &[u8]) {
         match self.decoder.decode(data) {
-            Ok(frame) => self.queue.push(
-                frame
-                    .data
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|b| i16::from_le_bytes(*b)),
-            ),
+            Ok(frame) => {
+                // The queue evens out what it can with every push.
+                for piece in frame.data.as_chunks::<2>().0.chunks(PIECE) {
+                    self.queue
+                        .push(piece.iter().map(|b| i16::from_le_bytes(*b)));
+                }
+            }
             Err(e) => log::debug!("sound packet: {e}"),
         }
     }
@@ -102,15 +105,16 @@ mod tests {
     use crate::opus::OpusEncoder;
     use sr_core::AudioFrame;
 
-    /// 10 ms of a tone per packet.
-    fn packets(n: usize) -> Vec<Vec<u8>> {
+    /// `ms` of a tone per packet.
+    fn packets_of(ms: usize, n: usize) -> Vec<Vec<u8>> {
         let config = AudioConfig::default();
         let mut encoder = OpusEncoder::new(&config, 128_000).unwrap();
+        encoder.set_frame_ms(ms as u8).unwrap();
         (0..n)
             .map(|i| {
-                let bytes: Vec<u8> = (0..480)
+                let bytes: Vec<u8> = (0..48 * ms)
                     .flat_map(|k| {
-                        let t = (i * 480 + k) as f32 / 48_000.0;
+                        let t = (i * 48 * ms + k) as f32 / 48_000.0;
                         let v = ((t * 440.0 * std::f32::consts::TAU).sin() * 12_000.0) as i16;
                         [v.to_le_bytes(), v.to_le_bytes()].concat()
                     })
@@ -121,7 +125,11 @@ mod tests {
             .collect()
     }
 
-    const PACKET: usize = 960;
+    fn packets(n: usize) -> Vec<Vec<u8>> {
+        packets_of(10, n)
+    }
+
+    const PACKET: usize = PIECE;
 
     #[test]
     fn reordered_and_repeated_packets_play_once_in_order() {
@@ -149,8 +157,34 @@ mod tests {
             r.packet(seq, &p[i]);
         }
         // The queue sheds single frames when it is this full.
-        let expected = (6 + 3 + MAX_CONCEALED as usize) * PACKET;
+        let expected = (6 + 3 + 5) * PACKET;
         assert!(queue.len().abs_diff(expected) <= 20, "{}", queue.len());
+    }
+
+    #[test]
+    fn long_packets_are_bridged_as_soon_as_a_later_one_is_here() {
+        for (ms, later) in [(20, 2), (40, 1)] {
+            let p = packets_of(ms, 6);
+            let (per_packet, queue) = (ms / 10 * PACKET, PcmQueue::default());
+            let mut r = AudioReceiver::new(queue.clone()).unwrap();
+            // The second one is only late.
+            for seq in [0usize, 1, 0] {
+                r.packet(seq as u32, &p[seq]);
+            }
+            assert_eq!(queue.len(), 2 * per_packet, "{ms} ms");
+            let mut out = vec![0; per_packet];
+            queue.fill(&mut out);
+            for k in 1..=later {
+                assert_eq!(r.concealed(), 0, "{ms} ms: {k} of {later}");
+                r.packet(2 + k as u32, &p[2 + k]);
+            }
+            assert_eq!(r.concealed(), 1, "{ms} ms");
+            // A long gap is not filled up.
+            r.packet(50, &p[4]);
+            r.packet(51, &p[5]);
+            let most = 1 + MAX_CONCEALED_MS / ms;
+            assert_eq!(r.concealed() as usize, most, "{ms} ms");
+        }
     }
 
     #[test]

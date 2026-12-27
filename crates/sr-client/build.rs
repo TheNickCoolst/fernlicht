@@ -19,6 +19,7 @@ fn main() {
         "IOSurface",
         "CoreGraphics",
         "Metal",
+        "Network",
     ] {
         println!("cargo:rustc-link-lib=framework={framework}");
     }

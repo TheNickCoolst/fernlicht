@@ -21,6 +21,7 @@
 use std::collections::VecDeque;
 
 use sr_proto::control::Network;
+use sr_transport::config::SLOW_FEEDBACK_US;
 use sr_transport::{FeedbackRecord, Least};
 
 /// Time is cut into slices of this length.
@@ -42,7 +43,9 @@ const REACTION_US: f64 = 30_000.0;
 /// The host begins with this in kbit/s, until its first picture has shown how
 /// fast the line is. Without a limit that alone could block a slow one.
 const START_KBPS: f64 = 4_000.0;
-/// If nothing is large enough to show that, it goes on without a limit.
+/// Leave room for sound and the tunnel on a long 2 Mbit/s path.
+const CAUTIOUS_KBPS: f64 = 1_500.0;
+/// When to stop waiting for a picture large enough to measure the line.
 const START_US: u64 = 1_000_000;
 /// When packets come in at less than this part of the speed at which they are
 /// sent, and have for this long, the line is no longer the same.
@@ -57,6 +60,11 @@ const EVEN: f64 = 0.62;
 const DOUBT_US: u64 = 50_000;
 /// Then it takes longer to be sure the next time, for a while.
 const WARY_US: u64 = 60_000_000;
+/// Packets that have waited this long are stuck, however few of them come in. That is
+/// a line with hardly any reception, and all that is sent now would only make it take
+/// longer until there is a picture again. For so many slices at least.
+const STUCK_US: i64 = 400_000;
+const STUCK: u64 = 15;
 /// Below this there is none.
 const EMPTY_US: i64 = 8_000;
 /// Nor is there if no video comes in for this long. What queues up comes in
@@ -80,6 +88,15 @@ const DREADFUL_US: f64 = 250_000.0;
 /// did when it was too much.
 const PATIENCE_US: u64 = 5_000_000;
 const MAX_PATIENCE_US: u64 = 120_000_000;
+/// With a limit this low, in kbit/s, such a try takes hardly any data and there is much
+/// to gain, so it does not wait longer than twice the shortest time.
+const LOW_KBPS: f64 = 1_000.0;
+/// A packet takes this long there.
+const PACKET_US: f64 = 9_600.0;
+/// So many pictures that are large enough tell how fast the line is. With little
+/// data few of them come, so those of the last seconds count as well.
+const TELLING: usize = 5;
+const OLDEST_US: u64 = 3_000_000;
 /// Single pictures show at once that the line has become faster. But if there is
 /// trouble again soon after that, it is one that comes and goes, and a steady
 /// picture is better than one that is good in between. Then the limit stays for
@@ -87,8 +104,8 @@ const MAX_PATIENCE_US: u64 = 120_000_000;
 const SOON_AGAIN_US: u64 = 20_000_000;
 const HOLD_US: u64 = 2_000_000;
 const LONGEST_HOLD_US: u64 = 60_000_000;
-/// Less is of no use.
-const LEAST_KBPS: f64 = 400.0;
+/// Less is of no use, not even at the most sparing [`Level`](sr_core::Level).
+const LEAST_KBPS: f64 = 200.0;
 /// Video takes this much more on the way: every packet has a header.
 const HEADERS: f64 = 1.05;
 /// The rest, such as the sound, takes so many kbit/s as long as nobody knows.
@@ -112,6 +129,12 @@ const REORDER_US: u64 = 4_000;
 /// router keeps only a few packets for a radio that is away. That has nothing to
 /// do with the data rate, and no reserve makes up for so many in a row.
 const BACK_US: u64 = 30_000;
+/// When nothing at all has come in for this long although more packets than this
+/// were sent, there was no reception. A queue that is full lets some through.
+const HOLE_US: u64 = 150_000;
+const HOLE: i32 = 5;
+/// After such a time the line may be another one.
+const LONG_HOLE_US: u64 = 1_000_000;
 /// This often a Mac on Wi-Fi leaves the channel of the router to look for others
 /// nearby (AirDrop and the like), if theirs is another one.
 const HOP_US: u64 = 524_288;
@@ -250,6 +273,8 @@ pub struct Line {
     /// The age of packets that did not have to wait.
     empty: Least,
     newest_seq: Option<u32>,
+    /// When the last packet came that has a number.
+    numbered_us: u64,
     /// Packets that did not come: first number, how many, and when that showed.
     holes: VecDeque<(u32, u32, u64)>,
     picture: Picture,
@@ -260,6 +285,8 @@ pub struct Line {
     /// All of the last second: when, how many bytes, and in how many µs.
     pictures: VecDeque<(u64, u64, u64)>,
     phase: Phase,
+    /// See [`Line::begin_with`].
+    start_kbps: f64,
     limit_kbps: f64,
     /// What the line is known to carry in all: as much as came through when it
     /// was too much, and more where that has worked since.
@@ -333,12 +360,14 @@ impl Default for Line {
             slices: VecDeque::with_capacity(SLICES + 1),
             empty: Least::new(10_000_000),
             newest_seq: None,
+            numbered_us: 0,
             holes: VecDeque::new(),
             picture: Picture::default(),
             between: 0,
             slow: VecDeque::new(),
             pictures: VecDeque::new(),
             phase: Phase::Starting,
+            start_kbps: START_KBPS,
             limit_kbps: START_KBPS,
             carried_kbps: f64::INFINITY,
             then_kbps: f64::INFINITY,
@@ -385,12 +414,24 @@ impl Line {
     pub fn new_way(&mut self, rtt_us: u64) {
         // The host goes by the numbers of the messages.
         *self = Line {
+            start_kbps: self.start_kbps,
+            limit_kbps: self.start_kbps,
             said: self.said,
             ..Line::default()
         };
         if rtt_us < LONG_WAY_US {
             // In the same house. Hardly any such line needs a limit.
             self.phase = Phase::Free;
+        }
+    }
+
+    /// Trust the line with no more than this in kbit/s until its first picture has
+    /// shown what it carries. Little is wanted, and that picture is a large one.
+    pub fn begin_with(&mut self, kbps: f64) {
+        self.start_kbps = kbps.min(START_KBPS);
+        if self.phase == Phase::Starting && self.first_us.is_none() {
+            // A new wish is no evidence that the path can carry more.
+            self.limit_kbps = self.limit_kbps.min(self.start_kbps);
         }
     }
 
@@ -428,6 +469,7 @@ impl Line {
     /// Take in a packet.
     pub fn packet(&mut self, p: &FeedbackRecord) {
         let now = p.arrival_us;
+        self.look_for_hole(p);
         self.look_for_pause(p);
         let late = self.number(p.seq, now);
         if p.channel != 0 {
@@ -468,10 +510,8 @@ impl Line {
                 self.pictures
                     .push_back((now, picture.bytes, picture.last_us - picture.first_us));
             }
-            while self.pictures.front().is_some_and(|p| now - p.0 > 1_000_000) {
-                self.pictures.pop_front();
-            }
-            *picture = Picture {
+            self.forget_pictures(now);
+            self.picture = Picture {
                 made_us: p.made_us,
                 first_us: now,
                 last_us: now,
@@ -484,6 +524,32 @@ impl Line {
         picture.bytes += u64::from(p.size) + between;
         picture.moments += (u64::from(p.size) + between) * (now - picture.first_us);
         picture.packets += 1;
+    }
+
+    /// How many bytes of a picture have to come after its first packet to tell how
+    /// fast the line is: two packets, or there is not much to go by. With a low
+    /// limit hardly any picture has that many, but on a line that slow a single one
+    /// takes so long that nobody can mistake it.
+    fn telling(&self) -> u64 {
+        if self.phase != Phase::Free && self.limit_kbps < LOW_KBPS {
+            1_000
+        } else {
+            2_000
+        }
+    }
+
+    /// Only the pictures of the last second count, or a few more until there are
+    /// enough of them.
+    fn forget_pictures(&mut self, now: u64) {
+        let telling = self.telling();
+        let mut newer = self.pictures.iter().filter(|p| p.1 > telling).count();
+        while let Some(&(at, bytes, _)) = self.pictures.front() {
+            newer -= usize::from(bytes > telling);
+            if now - at <= 1_000_000 || (now - at <= OLDEST_US && newer < TELLING) {
+                break;
+            }
+            self.pictures.pop_front();
+        }
     }
 
     /// The slice for `now`, a new one if need be.
@@ -550,6 +616,56 @@ impl Line {
         ahead <= 0
     }
 
+    /// Notice when there was no reception until this packet came. What got lost then
+    /// tells nothing about how much the line carries.
+    fn look_for_hole(&mut self, p: &FeedbackRecord) {
+        if p.seq == 0 {
+            return;
+        }
+        let still = p.arrival_us - self.numbered_us.min(p.arrival_us);
+        self.numbered_us = p.arrival_us;
+        let ahead = self.newest_seq.map_or(0, |n| p.seq.wrapping_sub(n) as i32);
+        if still < HOLE_US || ahead <= HOLE {
+            return;
+        }
+        if still >= LONG_HOLE_US {
+            self.begin_again(p.arrival_us);
+        }
+        self.newest_seq = None;
+        log::debug!(
+            "line: nothing came for {} ms, {ahead} packets lost",
+            still / 1000
+        );
+    }
+
+    /// Forget how long the way takes and how fast the line is, but not what it has
+    /// needed so far: its first picture shows at once if it carries less by now.
+    fn begin_again(&mut self, now: u64) {
+        let known = match self.phase {
+            Phase::Starting | Phase::Free => None,
+            Phase::Limited => Some(self.limit_kbps),
+            Phase::Draining { .. } => Some(self.limit_for(self.carried_kbps * SHARE, now)),
+        };
+        *self = Line {
+            phase: known.map_or(Phase::Starting, |_| Phase::Limited),
+            start_kbps: self.start_kbps,
+            limit_kbps: known.unwrap_or(START_KBPS).min(self.start_kbps),
+            carried_kbps: self.carried_kbps,
+            then_kbps: self.then_kbps,
+            patience_us: self.patience_us,
+            raise_us: now + 500_000,
+            try_us: now + PATIENCE_US,
+            loss: self.loss,
+            lost_us: self.lost_us,
+            loss_us: self.loss_us,
+            numbered_us: self.numbered_us,
+            ceiling_kbps: self.ceiling_kbps,
+            said: self.said,
+            said_us: self.said_us,
+            ..Line::default()
+        };
+    }
+
     /// Notice when the line has stood still until this packet came. A host that had
     /// nothing to send is another matter: what comes then has only just been made.
     fn look_for_pause(&mut self, p: &FeedbackRecord) {
@@ -608,7 +724,12 @@ impl Line {
                 .map(|s| s.age_us)
                 .min()
         };
-        let (old, new, empty) = (least(false)?, least(true)?, self.empty.get()?);
+        let (old, mut new, empty) = (least(false)?, least(true)?, self.empty.get()?);
+        // When the line has just become faster, all that came before seems to have
+        // waited. A single packet that did not shows that there is no queue.
+        if let Some(s) = self.slices.back().filter(|s| s.at >= end && s.has_age()) {
+            new = new.min(s.age_us);
+        }
         Some(Queue {
             late_us: old.min(new) - empty,
             now_us: new - empty,
@@ -627,6 +748,13 @@ impl Line {
             .map_or(0, |(age, empty)| age - empty)
     }
 
+    /// On a line this slow a packet of the usual size takes so much longer than a small
+    /// one, without any queue.
+    fn slowly_us(&self) -> i64 {
+        let kbps = self.carried_kbps.max(self.limit_kbps);
+        ((LOW_KBPS / kbps - 1.0).max(0.0) * PACKET_US) as i64
+    }
+
     /// Whether packets come in, and without waiting on the way.
     fn empty(&self, now: u64) -> bool {
         let from = (now / SLICE_US).saturating_sub(WINDOW);
@@ -637,7 +765,7 @@ impl Line {
             .min();
         least
             .zip(self.empty.get())
-            .is_some_and(|(age, empty)| age - empty < EMPTY_US)
+            .is_some_and(|(age, empty)| age - empty < EMPTY_US + self.slowly_us())
     }
 
     /// Lost packets of a thousand in the last half second and with the limit as
@@ -676,11 +804,13 @@ impl Line {
 
     /// What the rest took in the last second.
     fn others(&self, now: u64) -> f64 {
-        if self.slices.len() < SLICES / 2 {
+        let current = now / SLICE_US;
+        // There may be few packets, but it takes a moment to know how few.
+        let since = self.slices.front().map_or(current, |s| s.at);
+        if current < since + SLICES as u64 / 2 {
             return OTHERS_KBPS;
         }
-        self.rates((now / SLICE_US).saturating_sub(SLICES as u64), now)
-            .1
+        self.rates(current.saturating_sub(SLICES as u64), now).1
     }
 
     /// The limit for the video, if all together may take `kbps`.
@@ -710,9 +840,9 @@ impl Line {
         if now < self.trust_us || bytes < 10_000 {
             return None;
         }
-        // Two packets after the first, or there is not much to go by.
+        let telling = self.telling();
         let mut each: Vec<f64> = all()
-            .filter(|p| p.1 > 2_000)
+            .filter(|p| p.1 > telling)
             .map(|p| kbps(p.1, p.2))
             .collect();
         each.sort_by(f64::total_cmp);
@@ -720,7 +850,7 @@ impl Line {
         Some(Speed {
             usual: kbps(bytes, us),
             high: at(8).unwrap_or(f64::INFINITY),
-            low: at(2).filter(|_| each.len() >= 5),
+            low: at(2).filter(|_| each.len() >= TELLING),
         })
     }
 
@@ -756,6 +886,30 @@ impl Line {
             growth: 1.0 - carries / sent,
             lost: 0,
             carries,
+        })
+    }
+
+    /// Whether hardly anything comes through, and what does has waited longer and
+    /// longer. For [`Line::queue`] those are too few packets: it takes a line that goes
+    /// quiet for one that stands still for a moment.
+    fn stuck(&self, now: u64) -> Option<Trouble> {
+        let known = |(at, _)| now.saturating_sub(at) < STUCK_US as u64;
+        if self.trouble.is_some_and(known) || self.queue(now, WINDOW).is_some() {
+            return None;
+        }
+        let empty = self.empty.get()?;
+        let slices = self.slices.iter().rev().filter(|s| s.has_age());
+        let mut late = slices.map(|s| (s.at, s.age_us - empty));
+        let (last, late_us) = late.next()?;
+        let (since, before) = late
+            .take_while(|&(_, us)| us >= STUCK_US)
+            .find(|&(at, _)| at + STUCK <= last)?;
+        // After a moment everything comes at once, and each packet has waited less.
+        (late_us >= before).then(|| Trouble {
+            late_us,
+            growth: 1.0,
+            lost: 0,
+            carries: self.rate(since, now),
         })
     }
 
@@ -800,7 +954,8 @@ impl Line {
         let soon_gone = shrunk
             || queue.is_some_and(|q| q.growth < 0.0 && q.late_us as f64 / -q.growth < soon_us);
         let full = late_us >= EMPTY_US && lost >= OVERFLOW + 2 * self.lost_usually() as u32;
-        if (late_us >= LATE_US && !soon_gone) || full || lost >= TOO_MANY_LOST.max(self.tolerated) {
+        let late = late_us >= LATE_US + self.slowly_us();
+        if (late && !soon_gone) || full || lost >= TOO_MANY_LOST.max(self.tolerated) {
             // Without a queue nothing tells what the line carries, only that this
             // is too much.
             let half_a_second = (now / SLICE_US).saturating_sub(50);
@@ -832,11 +987,15 @@ impl Line {
     /// Think about the limit again. `rtt_us` is the round trip, `most` what the
     /// host sends at best in kbit/s.
     fn think(&mut self, now: u64, rtt_us: u64, most: f64) {
+        let slow_feedback = rtt_us >= SLOW_FEEDBACK_US;
+        if self.phase == Phase::Starting && slow_feedback {
+            self.limit_kbps = self.limit_kbps.min(CAUTIOUS_KBPS);
+        }
         if let Phase::Draining { since_us } = self.phase {
             // As long as there is a queue, the line does what it can.
             let queue = self
                 .queue(now, WINDOW / 2)
-                .filter(|q| q.late_us >= 2 * EMPTY_US);
+                .filter(|q| q.late_us >= 2 * EMPTY_US + self.slowly_us());
             if let Some(q) = queue.filter(|_| now - since_us >= 100_000) {
                 let current = now / SLICE_US;
                 let since = (since_us / SLICE_US).max(current.saturating_sub(SLICES as u64));
@@ -852,6 +1011,12 @@ impl Line {
                     self.limit_kbps = limit;
                 }
             }
+        }
+        // Whether the host has obeyed the last time does not matter for that.
+        let least = self.phase != Phase::Free && self.limit_kbps <= LEAST_KBPS;
+        if let Some(trouble) = self.stuck(now).filter(|_| !least) {
+            self.lower(now, rtt_us, trouble);
+            return;
         }
         let Some(fresh_us) = self.fresh_us else {
             if now >= self.settled_us + 3_000_000 {
@@ -890,7 +1055,13 @@ impl Line {
                 self.raise_us = now + 500_000;
                 self.try_us = now + PATIENCE_US;
             } else if self.first_us.is_some_and(|at| now - at > START_US) {
-                self.phase = Phase::Free;
+                // A quiet desktop says little about capacity. On a long path
+                // probe gradually when motion resumes instead of lifting the cap.
+                self.phase = if slow_feedback {
+                    Phase::Limited
+                } else {
+                    Phase::Free
+                };
             }
         }
         if self.phase != Phase::Free && self.limit_kbps >= most {
@@ -916,8 +1087,9 @@ impl Line {
         if before.is_none() {
             // The last try for more came too early.
             let tried = self.tried_us.is_some_and(|at| now - at < 10_000_000);
+            let longest = 2.0 * PATIENCE_US as f64 * (self.limit_kbps / LOW_KBPS).powi(2).max(1.0);
             self.patience_us = if tried {
-                (self.patience_us * 2).min(MAX_PATIENCE_US)
+                (self.patience_us * 2).min(MAX_PATIENCE_US.min(longest as u64))
             } else {
                 PATIENCE_US
             };
@@ -1126,15 +1298,23 @@ impl Line {
 mod tests {
     use super::*;
 
+    /// What a line carries at a time in seconds, in kbit/s.
+    type Carries = fn(f64) -> f64;
+
     /// A line with one queue, and a host that obeys the limit a moment later.
     struct Way {
-        /// What the line carries at a time in seconds.
-        kbps: fn(f64) -> f64,
+        /// Nothing gets through at 0.
+        kbps: Carries,
         queue_bytes: f64,
+        /// Propagation time in each direction and bytes outside the UDP payload.
+        delay_us: u64,
+        overhead: f64,
         /// What the pictures take without a limit.
         natural_kbps: f64,
         /// No picture can be smaller than this, in bytes.
         smallest: f64,
+        /// Only every so manieth of 60 pictures a second is sent.
+        every: u64,
         /// Added to the way of every packet at a time in seconds.
         extra_us: fn(f64) -> f64,
         /// Lost packets of a thousand.
@@ -1147,14 +1327,16 @@ mod tests {
     const WAY: Way = Way {
         kbps: |_| 100_000.0,
         queue_bytes: 200_000.0,
+        delay_us: 10_000,
+        overhead: 0.0,
         natural_kbps: 8_000.0,
         smallest: 500.0,
+        every: 1,
         extra_us: |_| 0.0,
         loss: 0,
         hops: false,
         seconds: 40,
     };
-    const DELAY_US: f64 = 10_000.0;
     const MOST: u32 = 15_000;
 
     #[derive(Default)]
@@ -1166,6 +1348,7 @@ mod tests {
         /// For each packet that came: when, how long it waited in ms, bytes.
         packets: Vec<(f64, f64, u32)>,
         sent: u32,
+        overflow: u32,
         hops: bool,
     }
 
@@ -1217,25 +1400,32 @@ mod tests {
             let (mut free, mut last) = (0.0f64, 0.0f64);
             let mut on_the_way: VecDeque<(u64, FeedbackRecord, f64)> = VecDeque::new();
             let mut orders: VecDeque<(u64, u32)> = VecDeque::new();
-            let (mut limit, mut seq, mut owed, mut kept) = (0, 0, 0.0f64, 0);
+            // The first limit goes with the request to start the stream.
+            let mut limit = line.news(0, 2 * self.delay_us, MOST).unwrap().limit_kbps;
+            course.limits.push((0.0, limit));
+            let (mut seq, mut owed, mut kept) = (0, 0.0f64, 0);
             for ms in 0..self.seconds * 1000 {
                 let (now, at) = (ms * 1000, ms as f64 / 1000.0);
                 while orders.front().is_some_and(|o| o.0 <= now) {
                     limit = orders.pop_front().unwrap().1;
                 }
-                if [0, 17, 34].contains(&(ms % 50)) {
+                let shown = [0, 17, 34].iter().position(|&n| n == ms % 50);
+                let is_sent = |n: usize| (ms / 50 * 3 + n as u64).is_multiple_of(self.every);
+                if shown.is_some_and(is_sent) {
                     let most = if limit > 0 {
                         f64::from(limit) * 0.9
                     } else {
                         f64::INFINITY
                     };
                     // One picture of six is large.
-                    let part = if ms % 100 == 0 { 2.0 } else { 0.8 };
+                    let large = ms % (100 * self.every) == 0;
+                    let part = if large { 2.0 } else { 0.8 };
+                    let fps = 60.0 / self.every as f64;
                     let kbps =
                         self.natural_kbps.min(most) * part * (0.8 + dice(400) as f64 / 1000.0);
-                    let mut bytes = (kbps * 1000.0 / 8.0 / 60.0).max(self.smallest);
+                    let mut bytes = (kbps * 1000.0 / 8.0 / fps).max(self.smallest);
                     // What was too large before is left out now.
-                    owed = (owed - most * 1000.0 / 8.0 / 60.0).max(0.0);
+                    owed = (owed - most * 1000.0 / 8.0 / fps).max(0.0);
                     if owed > most * 1000.0 / 8.0 / 10.0 {
                         continue;
                     }
@@ -1247,7 +1437,11 @@ mod tests {
                         seq += 1;
                         course.sent += 1;
                         let waiting = (free - now as f64).max(0.0) * rate / 8e3;
-                        if waiting > self.queue_bytes || dice(1000) < self.loss {
+                        if waiting > self.queue_bytes {
+                            course.overflow += 1;
+                            continue;
+                        }
+                        if dice(1000) < self.loss || rate == 0.0 {
                             continue;
                         }
                         let away = (now + 300_000) % HOP_US;
@@ -1262,8 +1456,9 @@ mod tests {
                         if kept > 0 {
                             free = free.max((now - away + 72_000) as f64);
                         }
-                        free = free.max(now as f64) + size * 8e3 / rate;
-                        last = last.max(free + DELAY_US + (self.extra_us)(at) + dice(300) as f64);
+                        free = free.max(now as f64) + (size + self.overhead) * 8e3 / rate;
+                        let delay = self.delay_us as f64;
+                        last = last.max(free + delay + (self.extra_us)(at) + dice(300) as f64);
                         let p = FeedbackRecord {
                             seq,
                             arrival_us: last as u64,
@@ -1271,7 +1466,7 @@ mod tests {
                             channel: 0,
                             made_us: now + 5_000_000,
                         };
-                        on_the_way.push_back((last as u64, p, last - now as f64 - DELAY_US));
+                        on_the_way.push_back((last as u64, p, last - now as f64 - delay));
                     }
                 }
                 while on_the_way.front().is_some_and(|p| p.0 <= now) {
@@ -1279,12 +1474,12 @@ mod tests {
                     line.packet(&p);
                     course.packets.push((at, wait / 1000.0, p.size));
                 }
-                if let Some(news) = line.news(now, 2 * DELAY_US as u64, MOST) {
+                if let Some(news) = line.news(now, 2 * self.delay_us, MOST) {
                     course.news = Some(news);
                     if news.limit_kbps != course.limits.last().map_or(0, |l| l.1) {
                         course.limits.push((at, news.limit_kbps));
                     }
-                    orders.push_back((now + DELAY_US as u64 + 30_000, news.limit_kbps));
+                    orders.push_back((now + self.delay_us + 30_000, news.limit_kbps));
                 }
             }
             course.hops = line.hops();
@@ -1359,7 +1554,7 @@ mod tests {
             (|_| 5_000.0, 2e6),
             (|_| 3_000.0, 100_000.0),
             (|_| 1_000.0, 100_000.0),
-        ] as [(fn(f64) -> f64, f64); 5]
+        ] as [(Carries, f64); 5]
         {
             let course = Way {
                 kbps,
@@ -1376,6 +1571,66 @@ mod tests {
                 "{rate}: {used} kbit/s, {wait} ms"
             );
         }
+    }
+
+    #[test]
+    fn a_two_megabit_vpn_does_not_fill_its_queue() {
+        let vpn = Way {
+            kbps: |_| 2_000.0,
+            delay_us: 50_000,
+            overhead: 88.0,
+            queue_bytes: 32_000.0,
+            ..WAY
+        };
+        let noisy = Way {
+            loss: 10,
+            extra_us: |t| ((t * 977.0).sin() + 1.0) * 5_000.0,
+            ..vpn
+        };
+        for course in [vpn.run(), noisy.run()] {
+            let (startup, _) = course.between(0.0, 1.0);
+            let (wait, used) = course.between(2.0, 40.0);
+            assert_eq!(course.overflow, 0, "{:?}", course.limits);
+            assert!(startup < 50.0, "startup: {startup:.1} ms");
+            assert!(
+                wait < 50.0 && used > 1_200.0,
+                "{used:.0} kbit/s, {wait:.1} ms"
+            );
+        }
+    }
+
+    #[test]
+    fn a_long_round_trip_alone_does_not_limit_a_fast_line() {
+        Way {
+            delay_us: 50_000,
+            ..WAY
+        }
+        .run()
+        .is_free();
+    }
+
+    #[test]
+    fn no_burst_after_a_quiet_start_on_a_long_path() {
+        let mut line = Line::default();
+        line.begin_with(800.0);
+        assert_eq!(line.news(0, 100_000, MOST).unwrap().limit_kbps, 800);
+        line.packet(&FeedbackRecord {
+            arrival_us: 50_000,
+            made_us: 0,
+            size: 400,
+            channel: 0,
+            seq: 1,
+        });
+        line.news(START_US + 60_000, 100_000, MOST);
+        assert_eq!(line.limit(), Some(800));
+        line.begin_with(f64::INFINITY);
+        line.new_way(100_000);
+        assert_eq!(
+            line.news(2_000_000, 100_000, MOST).unwrap().limit_kbps,
+            1_500
+        );
+        line.new_way(1_000);
+        assert_eq!(line.news(3_000_000, 1_000, MOST).unwrap().limit_kbps, 0);
     }
 
     #[test]
@@ -1397,6 +1652,135 @@ mod tests {
         let (wait, used) = course.between(12.0, 20.0);
         assert!(wait < 50.0 && used > 2_200.0, "{used} kbit/s, {wait} ms");
         assert_eq!(course.limit_at(24.0), 0, "{:?}", course.limits);
+    }
+
+    #[test]
+    fn a_tunnel_is_no_slow_line() {
+        fn hole(t: f64, seconds: f64, before: f64, after: f64) -> f64 {
+            match t - 10.0 {
+                t if t < 0.0 => before,
+                t if t < seconds => 0.0,
+                _ => after,
+            }
+        }
+        let run = |kbps, natural_kbps, every| {
+            Way {
+                kbps,
+                natural_kbps,
+                every,
+                seconds: 22,
+                ..WAY
+            }
+            .run()
+        };
+        // With room to spare nothing has changed soon after it.
+        for kbps in [
+            |t| hole(t, 0.3, 50_000.0, 50_000.0),
+            |t| hole(t, 4.0, 50_000.0, 50_000.0),
+        ] as [Carries; 2]
+        {
+            for (natural_kbps, every) in [(8_000.0, 1), (1_400.0, 2)] {
+                let course = run(kbps, natural_kbps, every);
+                assert_eq!(course.limit_at(10.4), 0, "{:?}", course.limits);
+                assert_eq!(course.limit_at(14.6), 0, "{:?}", course.limits);
+            }
+        }
+        // A slow line is filled as before, and so is one that has become slower.
+        for (kbps, rate) in [
+            (|t| hole(t, 0.3, 5_000.0, 5_000.0), 5_000.0),
+            (|t| hole(t, 4.0, 5_000.0, 5_000.0), 5_000.0),
+            (|t| hole(t, 4.0, 5_000.0, 900.0), 900.0),
+            (|t| hole(t, 4.0, 50_000.0, 900.0), 900.0),
+            (|t| hole(t, 4.0, 700.0, 700.0), 700.0),
+        ] as [(Carries, f64); 5]
+        {
+            let course = run(kbps, 8_000.0, 1);
+            let (wait, used) = course.between(15.0, 22.0);
+            assert!(
+                wait < 60.0 && used > rate * 0.7,
+                "{rate}: {used} kbit/s, {wait} ms, {:?}",
+                course.limits
+            );
+        }
+    }
+
+    #[test]
+    fn a_line_that_becomes_fast_is_noticed_with_little_data_as_well() {
+        // The most sparing levels: so few pictures and so small ones that a second of
+        // them says little.
+        let ways: [(Carries, f64, u64); 4] = [
+            (|t| if t < 20.0 { 300.0 } else { 50_000.0 }, 600.0, 3),
+            (|t| if t < 20.0 { 500.0 } else { 50_000.0 }, 600.0, 3),
+            (|t| if t < 20.0 { 900.0 } else { 8_000.0 }, 1_400.0, 2),
+            (|t| if t < 20.0 { 1_200.0 } else { 6_000.0 }, 1_400.0, 2),
+        ];
+        for (kbps, natural_kbps, every) in ways {
+            let course = Way {
+                kbps,
+                natural_kbps,
+                every,
+                seconds: 30,
+                ..WAY
+            }
+            .run();
+            let (before, limits) = (kbps(0.0), &course.limits);
+            let (_, used) = course.between(5.0, 20.0);
+            assert!(used > before * 0.7, "{before}: {used} kbit/s, {limits:?}");
+            // What came before the change has not waited, although it took longer.
+            let since = |at: f64| limits.iter().filter(move |l| l.0 >= at);
+            let least = since(20.0).map(|l| l.1).filter(|&l| l > 0).min();
+            let last = course.limit_at(19.99);
+            assert!(least.is_none_or(|l| l >= last), "{before}: {limits:?}");
+            // It may take as much as those levels are ever going to need.
+            let enough = |&(_, l): &(f64, u32)| l == 0 || l > 3_000;
+            let soon = since(20.0).find(|l| enough(l)).map(|l| l.0);
+            assert!(soon.is_some_and(|at| at < 22.0), "{before}: {limits:?}");
+        }
+    }
+
+    /// Two seconds of 1.5 Mbit/s without a queue, then what `later` says: when each
+    /// packet comes after that, and how long it has waited, in ms. Returns the limits.
+    fn after_a_calm_start(later: impl Iterator<Item = (u64, u64)>) -> Vec<(u64, u32)> {
+        let calm = (0..320).map(|k| (k * 25 / 4, 0));
+        let mut packets = calm
+            .chain(later.map(|(ms, waited)| (2_000 + ms, waited)))
+            .peekable();
+        let (mut line, mut seq, mut limits) = (Line::default(), 0, Vec::new());
+        for ms in 0..4_000u64 {
+            while let Some((_, waited)) = packets.next_if(|p| p.0 <= ms) {
+                seq += 1;
+                line.packet(&FeedbackRecord {
+                    seq,
+                    arrival_us: ms * 1000,
+                    size: 1200,
+                    channel: 0,
+                    made_us: 5_000_000 + (ms - waited) * 1000,
+                });
+            }
+            if let Some(news) = line.news(ms * 1000, 50_000, 0) {
+                if limits
+                    .last()
+                    .is_none_or(|l: &(u64, u32)| l.1 != news.limit_kbps)
+                {
+                    limits.push((ms, news.limit_kbps));
+                }
+            }
+        }
+        limits
+    }
+
+    #[test]
+    fn hardly_any_reception_is_noticed_although_hardly_anything_comes() {
+        // A packet every 160 ms, which is 60 kbit/s, and each has waited longer.
+        let limits = after_a_calm_start((1..12).map(|k| (k * 160, k * 150)));
+        let (at, least) = limits.last().copied().unwrap();
+        assert_eq!(f64::from(least), LEAST_KBPS);
+        assert!(at < 2_900, "{limits:?}");
+        // Nothing at all for a moment, and then all of it at once.
+        let calm = after_a_calm_start((0..0).map(|k| (k, k)));
+        let burst = (0..80).map(|k| (500 + k / 8, 500 - k * 25 / 4));
+        let on = (0..200).map(|k| (520 + k * 25 / 4, 0));
+        assert_eq!(after_a_calm_start(burst.chain(on)), calm);
     }
 
     #[test]

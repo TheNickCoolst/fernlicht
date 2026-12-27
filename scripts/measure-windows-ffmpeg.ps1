@@ -5,8 +5,8 @@
 param(
     [string] $Bench = ".\fernlicht-bench.exe",
     [string] $Ffmpeg = "ffmpeg.exe",
-    [string[]] $Cases = @("x264", "x264Auto", "stockAV1", "previousAV1", "fastAV1", "AV1", "H264", "HEVC", "flat"),
-    [ValidateSet("Motion", "Scroll")]
+    [string[]] $Cases = @("x264", "x264Auto", "stockAV1", "previousAV1", "fastAV1", "AV1", "savingAV1", "qualityAV1", "H264", "HEVC", "flat"),
+    [ValidateSet("Motion", "Continuous", "Scroll")]
     [string] $Scene = "Motion"
 )
 
@@ -27,6 +27,17 @@ $profiles = @{
     # this profile only above 60 fps for a fully adaptive encoder.
     fastAV1 = "$av -cq 37 -still_cq 24 -still_step 7 -move_cq 37 -move_period 12 -move_weak 7 -move_edge 6"
     AV1 = "$av60 -cq 37 -still_cq 27 -still_step 5 -move_cq 37 -move_period 12 -move_weak 7 -move_edge 6"
+    savingAV1 = "$av60 -cq 37 -still_cq 30 -still_step 5 -move_cq 37 -move_period 20 -move_weak 13.5 -move_edge 6"
+    qualityAV1 = "$av60 -cq 37 -still_cq 27 -still_step 5 -move_cq 37 -move_period 6 -move_weak 3 -move_edge 6"
+    # NVENC SDK 13.0 sweep candidates (untested on hardware yet):
+    av1NonRefP = "$av60 -cq 37 -still_cq 27 -still_step 5 -move_cq 37 -move_period 12 -move_weak 7 -move_edge 6 -nonref_p 1"
+    av1SpatialAQ = "$av60 -cq 37 -still_cq 27 -still_step 5 -move_cq 37 -move_period 12 -move_weak 7 -move_edge 6 -spatial-aq 1 -aq-strength 12"
+    av1TemporalAQ = "$av60 -cq 37 -still_cq 27 -still_step 5 -move_cq 37 -move_period 12 -move_weak 7 -move_edge 6 -temporal-aq 1"
+    av1Refs4 = "$av60 -cq 37 -still_cq 27 -still_step 5 -move_cq 37 -move_period 12 -move_weak 7 -move_edge 6 -refs 4"
+    av1ChromaPos = "$av60 -cq 37 -still_cq 27 -still_step 5 -move_cq 37 -move_period 12 -move_weak 7 -move_edge 6 -qp_cb_offset 4"
+    av1ChromaNeg = "$av60 -cq 37 -still_cq 27 -still_step 5 -move_cq 37 -move_period 12 -move_weak 7 -move_edge 6 -qp_cb_offset -4"
+    av1UHQ = "-c:v av1_nvenc -preset p5 -highbitdepth 1 -tune uhq -multipass disabled -rc-lookahead 0 -zerolatency 1 -delay 0 -forced-idr 1 -rc vbr -b:v 0 -cq 37"
+    hevc444Lossless = "-c:v hevc_nvenc -preset p4 -tune lossless -rgb_mode yuv444 -multipass disabled -rc-lookahead 0 -zerolatency 1 -delay 0 -forced-idr 1"
     H264 = "-c:v h264_nvenc -preset p1 $nv -cq 28 -still_cq 22 -still_step 3 -move_cq 28 -move_period 6 -move_weak 3 -move_edge 4"
     HEVC = "-c:v hevc_nvenc -preset p1 $nv -cq 29 -still_cq 20 -still_step 3 -move_cq 29 -move_period 6 -move_weak 2 -move_edge 4"
 }
@@ -87,7 +98,11 @@ $dir = New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) 
 Push-Location $dir.FullName
 try {
     $source = @("-f", "lavfi", "-i", "testsrc2=size=1920x1080:rate=60,trim=end_frame=180,tpad=stop_mode=clone:stop=120")
-    if ($Scene -eq "Scroll" -and ($Cases -ne "flat")) {
+    $motionFrames = 180
+    if ($Scene -eq "Continuous") {
+        $motionFrames = 300
+        $source = @("-f", "lavfi", "-i", "testsrc2=size=1920x1080:rate=60,trim=end_frame=300")
+    } elseif ($Scene -eq "Scroll" -and ($Cases -ne "flat")) {
         New-ScrollReference
         $source = @("-i", "reference.y4m")
     }
@@ -106,17 +121,27 @@ try {
         $report = Get-Content -Raw score.json | ConvertFrom-Json
         $scores = @($report.frames | ForEach-Object { $_.metrics.vmaf })
         if ($scores.Count -ne 300) { throw "Expected 300 scores for $case" }
+        $moving = 0..($motionFrames - 1)
+        $heldVmaf = $heldBytes = $peakHeldBytes = $null
+        if ($motionFrames -lt $sizes.Count) {
+            $held = $motionFrames..($sizes.Count - 1)
+            $heldVmaf = [math]::Round(($scores[$held] | Measure-Object -Average).Average, 3)
+            $counts = $sizes[$held] | Measure-Object -Sum -Maximum
+            $heldBytes = $counts.Sum
+            $peakHeldBytes = $counts.Maximum
+        }
         [pscustomobject]@{
             Case = $case
             Scene = $Scene
+            Frames = $sizes.Count
             Kbps = [math]::Round(($sizes | Measure-Object -Sum).Sum * 8 / 5000, 1)
-            MotionKbps = [math]::Round(($sizes[0..179] | Measure-Object -Sum).Sum * 8 / 3000, 1)
+            MotionKbps = [math]::Round(($sizes[$moving] | Measure-Object -Sum).Sum * 8 * 60 / ($motionFrames * 1000), 1)
             MeanVmaf = [math]::Round($report.pooled_metrics.vmaf.mean, 3)
-            MotionVmaf = [math]::Round(($scores[0..179] | Measure-Object -Average).Average, 3)
-            HeldVmaf = [math]::Round(($scores[180..299] | Measure-Object -Average).Average, 3)
+            MotionVmaf = [math]::Round(($scores[$moving] | Measure-Object -Average).Average, 3)
+            HeldVmaf = $heldVmaf
             P5Vmaf = [math]::Round(($scores | Sort-Object)[14], 3)
-            HeldBytes = ($sizes[180..299] | Measure-Object -Sum).Sum
-            PeakHeldBytes = ($sizes[180..299] | Measure-Object -Maximum).Maximum
+            HeldBytes = $heldBytes
+            PeakHeldBytes = $peakHeldBytes
         }
     }
 } finally {

@@ -26,5 +26,5 @@ pub mod trial;
 
 pub use controls::Controls;
 pub use pointer::Pointer;
-pub use session::{Health, Knock, Media, Quality, Remote, Session, Summary};
+pub use session::{Cost, Health, Knock, Media, Quality, Remote, Session, Summary};
 pub use sound::Sound;

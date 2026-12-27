@@ -4,6 +4,7 @@
 #import <Carbon/Carbon.h>
 #import <CoreVideo/CoreVideo.h>
 #import <IOSurface/IOSurface.h>
+#import <Network/Network.h>
 #import <QuartzCore/QuartzCore.h>
 #import <mach/mach_time.h>
 #import <mach/thread_policy.h>
@@ -31,6 +32,37 @@ static NSInteger sr_setting(NSString *key) {
         [NSUserDefaults.standardUserDefaults registerDefaults:@{ @"smooth" : @1 }];
     });
     return [NSUserDefaults.standardUserDefaults integerForKey:key];
+}
+
+// What the data costs that this Mac takes: 0 nothing, 1 there is only so much of it, as
+// with the hotspot of a phone, 2 the user has told macOS to save what it can ("Low Data
+// Mode"). It takes a moment to find out: until then, it is 0. Any thread.
+int sr_cost(void) {
+    static _Atomic int cost;
+    static nw_path_monitor_t monitor;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        monitor = nw_path_monitor_create();
+        nw_path_monitor_set_queue(
+            monitor, dispatch_queue_create("de.fernlicht.path", DISPATCH_QUEUE_SERIAL));
+        nw_path_monitor_set_update_handler(monitor, ^(nw_path_t path) {
+            cost = nw_path_is_constrained(path) ? 2 : nw_path_is_expensive(path) ? 1 : 0;
+        });
+        nw_path_monitor_start(monitor);
+    });
+    return cost;
+}
+
+// How much data to take is one number as well: Mbit/s, or below 0 one of the levels. See
+// `Quality::taking` in sr-viewer.
+static NSString *sr_level(NSInteger number) {
+    switch (number) {
+        case -1: return @"Sparsam";
+        case -2: return @"Ultrasparsam";
+        case -3: return @"Extrem sparsam";
+        case -4: return @"Ausgewogen";
+        default: return @"Qualität";
+    }
 }
 
 // How many times louder to play the sound; 0 as it is.
@@ -319,20 +351,26 @@ static CATextLayer *sr_text_layer(CGFloat size) {
     return item;
 }
 
+// A menu with one of several numbers to choose, 0 for the automatic one. Among the
+// `values`, that is a line.
 - (void)number:(NSString *)title
            key:(NSString *)key
      automatic:(NSString *)automatic
-       sparing:(NSString *)sparing
           unit:(NSString *)unit
         values:(NSArray<NSNumber *> *)values
             in:(NSMenu *)menu {
     NSMenu *choices = [[NSMenu alloc] initWithTitle:title];
     [self item:automatic action:@selector(choose:) key:key in:choices];
-    if (sparing) [self item:sparing action:@selector(choose:) key:key in:choices].tag = -1;
     [choices addItem:[NSMenuItem separatorItem]];
     for (NSNumber *value in values) {
-        NSString *name = [NSString stringWithFormat:@"%@%@", value, unit];
-        [self item:name action:@selector(choose:) key:key in:choices].tag = value.integerValue;
+        NSInteger number = value.integerValue;
+        if (number == 0) {
+            [choices addItem:[NSMenuItem separatorItem]];
+            continue;
+        }
+        NSString *name = number < 0 ? sr_level(number)
+                                    : [NSString stringWithFormat:@"%@%@", value, unit];
+        [self item:name action:@selector(choose:) key:key in:choices].tag = number;
     }
     NSMenuItem *item = [menu addItemWithTitle:title action:nil keyEquivalent:@""];
     item.submenu = choices;
@@ -340,14 +378,14 @@ static CATextLayer *sr_text_layer(CGFloat size) {
 
 - (NSMenuItem *)pictureMenu {
     NSMenu *menu = [[NSMenu alloc] initWithTitle:@"Bild und Ton"];
-    [self number:@"Bilder pro Sekunde" key:@"fps" automatic:@"Automatisch" sparing:nil unit:@""
+    [self number:@"Bilder pro Sekunde" key:@"fps" automatic:@"Automatisch" unit:@""
           values:@[ @30, @60, @90, @120, @144 ] in:menu];
-    [self number:@"Auflösung" key:@"height" automatic:@"Wie am PC" sparing:nil unit:@"p"
+    [self number:@"Auflösung" key:@"height" automatic:@"Wie am PC" unit:@"p"
           values:@[ @1440, @1080, @720 ] in:menu];
-    [self number:@"Datenrate (mehr = besseres Bild)" key:@"mbit"
-       automatic:@"Automatisch (am Kabel höhere Datenrate)" sparing:@"Immer sparsam" unit:@" Mbit/s"
-          values:@[ @5, @10, @20, @40, @80, @150 ] in:menu];
-    [self number:@"Ton lauter" key:@"boost" automatic:@"Normal" sparing:nil unit:@"-fach"
+    [self number:@"Datenverbrauch" key:@"mbit"
+       automatic:@"Automatisch (passt sich der Verbindung an)" unit:@" Mbit/s"
+          values:@[ @-5, @-4, @-1, @-2, @-3, @0, @5, @10, @20, @40, @80, @150 ] in:menu];
+    [self number:@"Ton lauter" key:@"boost" automatic:@"Normal" unit:@"-fach"
           values:@[ @2, @4, @8 ] in:menu];
     [self item:@"Mehr Bums (kräftiger Bass)" action:@selector(toggleChoice:) key:@"bass" in:menu];
     [menu addItem:[NSMenuItem separatorItem]];

@@ -101,6 +101,10 @@ impl View {
                     ),
                     None => "Bild startet …".into(),
                 };
+                if let Some((level, automatic)) = status.level {
+                    let how = if automatic { " (automatisch)" } else { "" };
+                    detail += &format!("\nDatenverbrauch: {}{how}", level.title());
+                }
                 if let Some(encoder) = encoder {
                     detail += &format!("\nVideo über {encoder}");
                 }
@@ -229,6 +233,7 @@ pub fn layout(view: &View) -> (i32, Vec<(Button, Area)>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sr_core::Level;
 
     fn ready() -> (Status, Machine) {
         let status = Status {
@@ -296,6 +301,11 @@ mod tests {
             "1920×1080, 60 Bilder/s, bis 15 Mbit/s\nVideo über Prozessor (x264)"
         );
         assert!(view.live);
+        status.level = Some((Level::Ultra, true));
+        let view = View::new(&status, &machine, false);
+        assert!(view
+            .detail
+            .contains("\nDatenverbrauch: Ultrasparsam (automatisch)\n"));
     }
 
     #[test]

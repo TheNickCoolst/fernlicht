@@ -1162,7 +1162,7 @@ mod tests {
     fn parity_makes_requests_unnecessary() {
         let mut r = Rig::fast();
         let frame: Vec<u8> = (0..730).map(|i| i as u8).collect();
-        let parity = parity::encode(&frame, 100, 30);
+        let parity = parity::encode(&frame, 100, 30, false);
         assert_eq!(parity.len(), 3);
         let mut got = Vec::new();
         for id in 1..3 {

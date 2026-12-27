@@ -13,7 +13,7 @@ use sr_input::macos::INJECTED_EVENT_TAG;
 use sr_transport::Waker;
 use sr_viewer::health::{loudness, summary};
 use sr_viewer::pacer::Pacer;
-use sr_viewer::{Pointer, Quality, Remote, Session};
+use sr_viewer::{Cost, Pointer, Quality, Remote, Session};
 
 use crate::between::{Between, Next};
 use crate::media::{age, evenness};
@@ -50,6 +50,7 @@ extern "C" {
     fn sr_win_text(numbers: c_int, text: *const c_char);
     fn sr_win_shape(rgba: *const u8, width: u32, height: u32, hot_x: u32, hot_y: u32);
     fn sr_win_pointer(apart: c_int, elsewhere: c_int, x: f64, y: f64, across: u32, down: u32);
+    fn sr_cost() -> c_int;
     fn sr_quality(height: *mut c_int, fps: *mut c_int, mbit: *mut c_int, pointer: *mut c_int);
     fn sr_boost() -> c_int;
     fn sr_bass() -> c_int;
@@ -433,6 +434,7 @@ impl Desk {
     pub fn attach(&self, session: &Session, decoding_us: Arc<AtomicU64>, sound: PcmQueue) {
         let remote = session.remote();
         choose_sound(&sound);
+        remote.set_cost(cost());
         remote.set_quality(*lock(&self.quality));
         // The host may have started anew, and its clock with it.
         *lock(&self.screen.pacer) = Pacer::default();
@@ -482,6 +484,7 @@ impl Desk {
         let Some(live) = lock(&self.live).clone() else {
             return;
         };
+        live.remote.set_cost(cost());
         let health = live.remote.health();
         say(if health.silent < SILENCE {
             ""
@@ -531,6 +534,13 @@ fn choose_sound(sound: &PcmQueue) {
     sound.set_bass(bass);
 }
 
+/// What the data costs at the moment. macOS takes a moment to find out after the first
+/// time that it is asked. Any thread.
+pub fn cost() -> Cost {
+    // SAFETY: no arguments.
+    Cost::from_number(unsafe { sr_cost() })
+}
+
 /// The picture chosen in the menu. Main thread.
 pub fn chosen_quality() -> Quality {
     let (mut height, mut fps, mut mbit, mut pointer) = (0, 0, 0, 0);
@@ -542,10 +552,10 @@ pub fn chosen_quality() -> Quality {
         width: if height > 0 { 7680 } else { 0 },
         height,
         fps: fps.clamp(0, 240) as u8,
-        bitrate_kbps: mbit.clamp(0, 200) as u32 * 1000,
-        sparing: mbit < 0,
         own_pointer: pointer != 0,
+        ..Quality::default()
     }
+    .taking(mbit)
 }
 
 struct Context<'a> {
@@ -798,6 +808,7 @@ pub fn quit() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sr_core::Level;
 
     fn translate(t: &mut Translator, kind: c_int, code: c_int, down: bool) -> Vec<InputEvent> {
         let mut out = Vec::new();
@@ -821,13 +832,13 @@ mod tests {
         usual.change(menu(144), false);
         assert_eq!(*lock(&usual.quality), menu(144));
 
-        let sparing = Quality {
-            sparing: true,
+        let little = Quality {
+            level: Some(Level::Ultra),
             ..Quality::default()
         };
-        let asked = desk(sparing);
+        let asked = desk(little);
         asked.change(menu(144), false);
-        assert_eq!(*lock(&asked.quality), sparing);
+        assert_eq!(*lock(&asked.quality), little);
         asked.change(menu(144), true);
         assert_eq!(*lock(&asked.quality), menu(144));
     }

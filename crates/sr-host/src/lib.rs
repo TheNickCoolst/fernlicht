@@ -19,6 +19,7 @@
 //! * [`transport`]: `sr-transport`/`sr-proto` integration: video link, input and control events.
 //! * [`status`]: the state a window can show.
 //! * [`tuning`]: the client's wishes and the network's limits.
+//! * [`level`]: how much data the video takes, found out by trying.
 //! * [`ffmpeg`]: video through an ffmpeg child process (Windows).
 //! * [`session`]: daemon and loopback session orchestration.
 
@@ -29,6 +30,7 @@ pub mod config;
 pub mod discovery;
 pub mod door;
 pub mod ffmpeg;
+pub mod level;
 pub mod logger;
 pub mod metrics;
 pub mod pattern;

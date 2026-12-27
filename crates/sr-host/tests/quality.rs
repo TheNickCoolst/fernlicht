@@ -157,12 +157,7 @@ fn a_client_chooses_rate_and_bitrate_while_the_stream_runs() {
 fn ffmpeg_follows_the_client_and_repairs_the_picture_at_once() {
     use std::os::unix::fs::PermissionsExt;
 
-    let real = sr_host::ffmpeg::find_program(None);
-    if std::process::Command::new(&real)
-        .arg("-version")
-        .output()
-        .is_err()
-    {
+    if sr_host::ffmpeg::installed().is_none() {
         return;
     }
     // Turns the capture of the desktop into a moving test picture.
@@ -188,6 +183,7 @@ exec ffmpeg "${args[@]}"
     let rate = DataRate {
         kbps: 8000,
         spend: false,
+        level: sr_core::Level::Balanced,
     };
     let args = setup.ffmpeg(Codec::H264, 0, 60, rate, Some((320, 180)), true);
     assert!(args.keyframes, "{args:?}");

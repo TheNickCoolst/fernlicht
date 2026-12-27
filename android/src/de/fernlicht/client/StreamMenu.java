@@ -20,7 +20,8 @@ import java.util.function.IntConsumer;
 final class StreamMenu {
     /** 0 leaves the choice to the PC. */
     private static final int[] HEIGHTS = {0, 1440, 1080, 720};
-    private static final int[] MBITS = {0, 5, 10, 20, 40, 80};
+    /** Mbit/s, or below 0 one of the levels, as in Quality::taking of sr-viewer. */
+    private static final int[] DATA = {0, -5, -4, -1, -2, -3, 5, 10, 20, 40, 80};
     private static final int[] RATES = {30, 60, 90, 120};
     /** Video formats, each better than the one before for the same data. */
     private static final String[] FORMATS = {"video/avc", "video/hevc", "video/av01"};
@@ -122,7 +123,7 @@ final class StreamMenu {
         System.arraycopy(RATES, 0, rates, 1, count - 1);
         number("Bilder pro Sekunde", "fps", rates, "Automatisch", "", refresh);
         number("Auflösung", "height", HEIGHTS, "Wie am PC", "p", refresh);
-        number("Datenrate in Mbit/s", "mbit", MBITS, "Automatisch", "", refresh);
+        number("Datenverbrauch", "mbit", DATA, "Automatisch", " Mbit/s", refresh);
         // For when the automatic choice is a bad one on some device.
         int best = FORMATS.length - 1;
         choice("Videoformat", new String[] {"Automatisch", "HEVC", "H.264"},
@@ -174,13 +175,25 @@ final class StreamMenu {
         String[] names = new String[values.length];
         int current = 0;
         for (int i = 0; i < values.length; i++) {
-            names[i] = values[i] == 0 ? automatic : values[i] + unit;
+            names[i] = values[i] == 0 ? automatic
+                    : values[i] < 0 ? level(values[i]) : values[i] + unit;
             if (values[i] == settings.getInt(key, 0)) current = i;
         }
         choice(title, names, current, which -> {
             settings.edit().putInt(key, values[which]).apply();
             apply(settings, refresh);
         });
+    }
+
+    /** The name of one of the numbers below 0 in {@link #DATA}. */
+    private static String level(int number) {
+        switch (number) {
+            case -1: return "Sparsam";
+            case -2: return "Ultrasparsam";
+            case -3: return "Extrem sparsam";
+            case -4: return "Ausgewogen";
+            default: return "Qualität";
+        }
     }
 
     /** A line of buttons of which one is chosen. */
@@ -212,6 +225,8 @@ final class StreamMenu {
         scroll.setHorizontalScrollBarEnabled(false);
         scroll.addView(line);
         page.addView(scroll);
+        // The chosen one may be too far to the right to be seen.
+        scroll.post(() -> scroll.scrollTo(buttons[current].getLeft() - px(40), 0));
         return heading;
     }
 

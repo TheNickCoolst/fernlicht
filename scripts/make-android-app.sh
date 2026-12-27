@@ -22,7 +22,7 @@ rm -rf "$work"
 mkdir -p "$work/classes" "$work/dex" "$work/apk/lib/arm64-v8a" dist
 "$tools/aapt2" compile --dir android/res -o "$work/res.zip"
 "$tools/aapt2" link "$work/res.zip" -I "$jar" --manifest android/AndroidManifest.xml \
-    --min-sdk-version 26 --target-sdk-version 35 --version-code 6 --version-name 0.5.1 \
+    --min-sdk-version 26 --target-sdk-version 35 --version-code 7 --version-name 0.5.2 \
     --java "$work/gen" -o "$work/base.apk"
 javac -nowarn -Xlint:-options -Xlint:-deprecation --release 17 -classpath "$jar" \
     -d "$work/classes" $(find android/src "$work/gen" -name '*.java')

@@ -684,6 +684,60 @@ impl Capturer for WindowsCapturer {
             // Coalesce overlapping/touching dirty rects to reduce encode work.
             let damage = coalesce_damage(&damage);
 
+            // Move rects (scrolling / window drags) from Desktop Duplication.
+            use windows::Win32::Graphics::Dxgi::DXGI_OUTDUPL_MOVE_RECT;
+            let mut move_required: u32 = 0;
+            // SAFETY: FFI call; move_required receives the byte size needed.
+            let _ = unsafe {
+                inner
+                    .duplication
+                    .GetFrameMoveRects(0, core::ptr::null_mut(), &mut move_required)
+            };
+            const MAX_MOVE_BYTES: u32 = 64 * 1024;
+            if move_required > MAX_MOVE_BYTES {
+                move_required = 0;
+            }
+            const MAX_MOVE_RECTS: usize =
+                (64 * 1024) / core::mem::size_of::<DXGI_OUTDUPL_MOVE_RECT>();
+            let mut move_rects: SmallVec<[sr_core::MoveRect; 4]> = SmallVec::new();
+            if move_required > 0 {
+                let mut moves_buf = [DXGI_OUTDUPL_MOVE_RECT::default(); MAX_MOVE_RECTS];
+                let want_moves = (move_required as usize
+                    / core::mem::size_of::<DXGI_OUTDUPL_MOVE_RECT>())
+                .clamp(1, MAX_MOVE_RECTS);
+                let mut got_bytes: u32 = 0;
+                // SAFETY: buffer sized above; FFI writes at most got_bytes.
+                if unsafe {
+                    inner.duplication.GetFrameMoveRects(
+                        (want_moves * core::mem::size_of::<DXGI_OUTDUPL_MOVE_RECT>()) as u32,
+                        moves_buf.as_mut_ptr(),
+                        &mut got_bytes,
+                    )
+                }
+                .is_ok()
+                {
+                    let count = (got_bytes as usize
+                        / core::mem::size_of::<DXGI_OUTDUPL_MOVE_RECT>())
+                    .min(want_moves);
+                    for m in moves_buf.iter().take(count) {
+                        let w = m.DestinationRect.right - m.DestinationRect.left;
+                        let h = m.DestinationRect.bottom - m.DestinationRect.top;
+                        if let Some(nm) = normalize_move_rect(
+                            m.SourcePoint.x,
+                            m.SourcePoint.y,
+                            m.DestinationRect.left,
+                            m.DestinationRect.top,
+                            w,
+                            h,
+                            inner.width,
+                            inner.height,
+                        ) {
+                            move_rects.push(nm);
+                        }
+                    }
+                }
+            }
+
             // GPU-copy the acquired desktop texture into a reusable owned
             // texture before ReleaseFrame. Reusing the texture avoids a per-frame
             // GPU allocation on the steady-state path (lower latency). Two slots
@@ -913,6 +967,7 @@ impl Capturer for WindowsCapturer {
                 size: sr_core::Resolution::new(width, height),
                 format,
                 damage,
+                move_rects,
                 surface: ns,
                 cursor,
             };
@@ -1534,6 +1589,7 @@ fn wgc_next_frame(
         size: sr_core::Resolution::new(width, height),
         format,
         damage,
+        move_rects: SmallVec::new(),
         surface: ns,
         cursor,
     }))
@@ -1783,6 +1839,59 @@ pub fn normalize_dirty_rect(
     } else {
         Some(Rect::new(x0, y0, x1 - x0, y1 - y0))
     }
+}
+
+/// Validate and clamp a DXGI move rect into the frame bounds.
+///
+/// Drops empty, negative, or out-of-bounds moves so downstream GPU/SCC copies
+/// can assume both source and destination fit strictly inside `frame_w x frame_h`.
+///
+/// ```
+/// use sr_core::MoveRect;
+/// use sr_capture_windows::normalize_move_rect;
+/// assert_eq!(
+///     normalize_move_rect(0, 6, 0, 0, 100, 50, 100, 60),
+///     Some(MoveRect::new(0, 6, 0, 0, 100, 50))
+/// );
+/// assert_eq!(normalize_move_rect(0, 0, 90, 0, 20, 10, 100, 60), None);
+/// ```
+#[allow(clippy::too_many_arguments)]
+pub fn normalize_move_rect(
+    src_x: i32,
+    src_y: i32,
+    dst_x: i32,
+    dst_y: i32,
+    w: i32,
+    h: i32,
+    frame_w: u32,
+    frame_h: u32,
+) -> Option<sr_core::MoveRect> {
+    if w <= 0 || h <= 0 || src_x < 0 || src_y < 0 || dst_x < 0 || dst_y < 0 {
+        return None;
+    }
+    let (sx, sy, dx, dy, uw, uh) = (
+        src_x as u64,
+        src_y as u64,
+        dst_x as u64,
+        dst_y as u64,
+        w as u64,
+        h as u64,
+    );
+    let (fw, fh) = (u64::from(frame_w), u64::from(frame_h));
+    if sx + uw > fw || sy + uh > fh || dx + uw > fw || dy + uh > fh {
+        return None;
+    }
+    if sx == dx && sy == dy {
+        return None;
+    }
+    Some(sr_core::MoveRect::new(
+        src_x as u32,
+        src_y as u32,
+        dst_x as u32,
+        dst_y as u32,
+        w as u32,
+        h as u32,
+    ))
 }
 
 /// Convert a high-resolution scroll delta (WHEEL_DELTA units) to a normalized
@@ -2186,6 +2295,21 @@ mod tests {
             Some(Rect::new(95, 95, 5, 5))
         );
         assert_eq!(normalize_dirty_rect(200, 200, 10, 10, 100, 100), None);
+    }
+
+    #[test]
+    fn normalize_move_rect_bounds_and_noop() {
+        assert_eq!(
+            normalize_move_rect(0, 6, 0, 0, 1920, 1074, 1920, 1080),
+            Some(sr_core::MoveRect::new(0, 6, 0, 0, 1920, 1074))
+        );
+        assert_eq!(normalize_move_rect(0, 0, 0, 0, 100, 100, 1920, 1080), None);
+        assert_eq!(normalize_move_rect(-1, 0, 0, 0, 100, 100, 1920, 1080), None);
+        assert_eq!(
+            normalize_move_rect(1900, 0, 0, 0, 100, 100, 1920, 1080),
+            None
+        );
+        assert_eq!(normalize_move_rect(0, 0, 0, 10, 0, 10, 1920, 1080), None);
     }
 
     #[test]

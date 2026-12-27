@@ -14,8 +14,14 @@ const KEPT: usize = 8;
 /// gives it up.
 pub(crate) const APART: u32 = 2;
 /// Below so many lost of a thousand packets that is not worth it: hardly anybody
-/// hears a single gap.
-pub(crate) const TWICE_FROM: u16 = 3;
+/// hears a single gap. Where data is scarce, there may be a few more of them.
+pub(crate) fn twice_from(sparing: bool) -> u16 {
+    if sparing {
+        15
+    } else {
+        3
+    }
+}
 /// With a longer round trip the answer comes too late.
 const SHORT_WAY_US: u64 = 15_000;
 /// More than this in a row is a pause, not a loss.

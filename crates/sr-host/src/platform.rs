@@ -108,6 +108,7 @@ pub fn ffmpeg_video(config: &Config) -> Result<Option<Ffmpeg>> {
     let rate = DataRate {
         kbps: config.bitrate_kbps,
         spend: config.bitrate_chosen,
+        level: config.level.unwrap_or_default(),
     };
     Ok(Some(setup.ffmpeg(
         config.codec,

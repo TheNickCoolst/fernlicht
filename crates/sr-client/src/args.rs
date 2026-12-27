@@ -2,6 +2,8 @@
 
 use std::net::SocketAddr;
 
+use sr_core::Level;
+
 #[derive(Debug, Default)]
 pub struct Args {
     pub connect: Option<SocketAddr>,
@@ -20,8 +22,8 @@ pub struct Args {
     /// What the host is asked for, 0 where it may choose.
     pub fps: u8,
     pub bitrate_kbps: u32,
-    /// Little data, even over a cable.
-    pub sparing: bool,
+    /// How much data to take, found out all the time without it.
+    pub level: Option<Level>,
     pub height: u16,
 }
 
@@ -76,8 +78,15 @@ impl Args {
                     let val = args.get(i).ok_or("--height requires a value")?;
                     a.height = val.parse().map_err(|e| format!("invalid height: {e}"))?;
                 }
+                "--level" => {
+                    i += 1;
+                    let val = args.get(i).ok_or("--level requires a value")?;
+                    let level = Level::parse(val).ok_or(format!("unknown level: {val}"))?;
+                    a.level = Some(level);
+                }
                 "--take" => a.take = true,
-                "--sparing" => a.sparing = true,
+                // From when there was only one that takes little.
+                "--sparing" => a.level = Some(Level::Saving),
                 "--headless" => {
                     a.headless = true;
                 }
@@ -150,13 +159,23 @@ mod tests {
         let words = ["srclient", "--fps", "120", "--bitrate", "40000"].map(String::from);
         let args = Args::parse(&words).unwrap();
         assert_eq!((args.fps, args.bitrate_kbps, args.height), (120, 40_000, 0));
-        assert!(!args.sparing);
-        assert!(
-            Args::parse(&["srclient".into(), "--sparing".into()])
-                .unwrap()
-                .sparing
-        );
+        assert_eq!(args.level, None);
         assert!(Args::parse(&["srclient".into(), "--fps".into(), "300".into()]).is_err());
+    }
+
+    #[test]
+    fn every_level_can_be_asked_for() {
+        let level = |words: &[&str]| {
+            let words: Vec<_> = words.iter().map(|w| w.to_string()).collect();
+            Args::parse(&words).map(|args| args.level)
+        };
+        for wanted in Level::ALL {
+            let args = ["srclient", "--level", wanted.as_str()];
+            assert_eq!(level(&args), Ok(Some(wanted)));
+        }
+        assert_eq!(level(&["srclient", "--sparing"]), Ok(Some(Level::Saving)));
+        assert!(level(&["srclient", "--level", "little"]).is_err());
+        assert!(level(&["srclient", "--level"]).is_err());
     }
 
     #[test]

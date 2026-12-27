@@ -8,15 +8,19 @@ use std::time::{Duration, Instant};
 
 use crate::fine;
 use crate::line::Line;
-use crate::outbox::{self, Outbox};
+use crate::outbox::Outbox;
 use crate::pointer::{Pointer, Pointers};
 use crate::route;
 use crate::sound::Sound;
-use sr_core::{Codec, Error, InputEvent, Resolution, Result};
-use sr_proto::control::{ControlMessage, StreamConfig, POINTER_APART, STOP_TAKEN_OVER};
+use sr_core::{Codec, Error, InputEvent, Level, Resolution, Result};
+use sr_proto::control::{ControlMessage, StreamConfig, Thrift, POINTER_APART, STOP_TAKEN_OVER};
+use sr_transport::config::{session_timeout, SLOW_FEEDBACK_US};
 use sr_transport::{
     SrFecDecoder, Stages, Transport, TransportConfig, TransportEvent, Waker, Way, Ways,
 };
+
+/// Pace movement at 125 Hz until the host reports its level.
+const DEFAULT_INPUT_PACE_US: u64 = 8_000;
 
 /// How long to wait for the host before giving up.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
@@ -52,11 +56,94 @@ pub struct Quality {
     pub fps: u8,
     /// Zero uses a per-frame budget on fast links and host tuning elsewhere.
     pub bitrate_kbps: u32,
-    /// Take little data on any way.
-    pub sparing: bool,
+    /// How much data to take on any way, as long as there is no `bitrate_kbps`.
+    /// Without a level that is found out all the time: as much as the network
+    /// carries and [`Remote::set_cost`] allows.
+    pub level: Option<Level>,
     /// This side draws the mouse pointer, so that it follows the mouse at once. The
     /// host leaves it out of the picture, if it knows how to.
     pub own_pointer: bool,
+}
+
+impl Quality {
+    /// With as much data as `number` says, which is how the menus of the apps keep
+    /// that choice: so many Mbit/s, 0 for what the network carries, or below that one
+    /// of the levels.
+    pub fn taking(self, number: i32) -> Quality {
+        Quality {
+            bitrate_kbps: number.clamp(0, 200) as u32 * 1000,
+            level: match number {
+                0.. => None,
+                // It was the only one once, and people have chosen it.
+                -1 => Some(Level::Saving),
+                -2 => Some(Level::Ultra),
+                -3 => Some(Level::Extreme),
+                -4 => Some(Level::Balanced),
+                ..=-5 => Some(Level::Quality),
+            },
+            ..self
+        }
+    }
+}
+
+/// What the data costs that this device takes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Cost {
+    /// Nothing, as far as anybody knows.
+    #[default]
+    Nothing,
+    /// There is only so much of it: mobile data, or the hotspot of a phone.
+    Counted,
+    /// The user has told the device to save what it can.
+    Precious,
+}
+
+impl Cost {
+    /// The other way round for those who can only say a number: 0, 1 or more.
+    pub fn from_number(number: i32) -> Cost {
+        match number {
+            ..=0 => Cost::Nothing,
+            1 => Cost::Counted,
+            2.. => Cost::Precious,
+        }
+    }
+
+    /// The best level that it is worth.
+    fn best(self) -> Level {
+        match self {
+            Cost::Nothing => Level::Quality,
+            Cost::Counted => Level::Ultra,
+            Cost::Precious => Level::Extreme,
+        }
+    }
+}
+
+/// Minimum time between movement packets. On a long path, batch movement at
+/// up to 50 Hz. Keys, clicks and button transitions bypass the wait.
+fn input_pace(level: Option<Level>, rtt_us: u64) -> u64 {
+    if rtt_us >= SLOW_FEEDBACK_US {
+        return match level {
+            Some(Level::Extreme) => 50_000,
+            Some(Level::Ultra) => 33_000,
+            _ => 20_000,
+        };
+    }
+    match level {
+        Some(Level::Ultra) => 16_000,
+        Some(Level::Extreme) => 33_000,
+        Some(Level::Saving) => 4_000,
+        _ => 0,
+    }
+}
+
+/// What a line is trusted with at `level` until it has shown what it carries, in
+/// kbit/s.
+fn first_kbps(level: Level) -> f64 {
+    match level {
+        Level::Ultra => 1_500.0,
+        Level::Extreme => 800.0,
+        _ => f64::INFINITY,
+    }
 }
 
 /// How a running session is doing, measured over the last second.
@@ -82,11 +169,15 @@ pub struct Health {
     pub hops: bool,
     /// The fast-link budget is active without a network limit.
     pub fine: bool,
+    /// How much data the host makes do with, and whether it found that out by
+    /// itself. `None` from hosts that know no levels, and with a chosen data rate.
+    pub level: Option<(Level, bool)>,
 }
 
 #[derive(Default)]
 struct Desk {
     wish: Quality,
+    cost: Cost,
     /// The best one this side can show.
     codec: Codec,
     /// One of the two was changed and the host does not know it yet.
@@ -112,6 +203,19 @@ impl Remote {
             let mut desk = lock(&self.desk);
             desk.changed |= desk.wish != quality;
             desk.wish = quality;
+        }
+        self.waker.wake();
+    }
+
+    /// The device goes online in another way now, with data that is worth this much.
+    pub fn set_cost(&self, cost: Cost) {
+        {
+            let mut desk = lock(&self.desk);
+            if desk.cost == cost {
+                return;
+            }
+            desk.cost = cost;
+            desk.changed = true;
         }
         self.waker.wake();
     }
@@ -159,14 +263,22 @@ pub struct Session {
     outbox: Outbox,
     desk: Arc<Mutex<Desk>>,
     line: Line,
+    /// A first estimate for the startup limit, before any pings have returned.
+    handshake_us: u64,
     /// Whether the host answered as quickly as over a cable.
     quick: bool,
+    /// Whether it does so on the way that is in use now. Then the data costs
+    /// nothing, even if the device goes online with a phone.
+    near: bool,
     /// When the way changed last, until it is clear whether that one is quick.
     moved: Option<Instant>,
     /// It is not the way any more that it began with.
     strayed: bool,
     /// Automatic fast-link rate, if requested.
     fine: Option<u32>,
+    /// The number of the last [`Thrift`] message in either direction.
+    asked: u16,
+    told: Option<u16>,
 }
 
 /// While a keyframe is needed, it is asked for this often at least.
@@ -224,10 +336,13 @@ impl Session {
             Ways::open(way, &config, Box::new(find))
         };
         let mut quick = false;
+        let mut handshake_us = 0;
         let ways = if let Some(key) = key {
-            let shake = |way: Way| {
+            let mut shake = |way: Way| {
                 let ways = open(way)?;
+                let start = Instant::now();
                 let keys = sr_crypto::client_handshake(&ways, key, knock.take, knock.timeout)?;
+                handshake_us = start.elapsed().as_micros() as u64;
                 Ok::<_, Error>((ways, keys))
             };
             let way;
@@ -247,9 +362,11 @@ impl Session {
         } else {
             open(route::usual(host))?
         };
+        let mut outbox = Outbox::default();
+        outbox.set_pace(DEFAULT_INPUT_PACE_US);
         Ok(Session {
             transport: Transport::from_ways(ways, config, stages)?,
-            outbox: Outbox::default(),
+            outbox,
             desk: Arc::new(Mutex::new(Desk {
                 codec,
                 // Even without a wish, to learn what the host sends.
@@ -257,10 +374,14 @@ impl Session {
                 ..Desk::default()
             })),
             line: Line::default(),
+            handshake_us,
             quick,
+            near: quick,
             moved: None,
             strayed: false,
             fine: None,
+            asked: 0,
+            told: None,
         })
     }
 
@@ -291,20 +412,32 @@ impl Session {
 
     /// Tell the host about a new wish, if there is one.
     fn send_wish(&mut self) {
-        let (wish, codec) = {
+        let (wish, codec, cost) = {
             let mut desk = lock(&self.desk);
             if !std::mem::take(&mut desk.changed) {
                 return;
             }
-            (desk.wish, desk.codec)
+            (desk.wish, desk.codec, desk.cost)
         };
-        let fine = self.quick && wish.bitrate_kbps == 0 && !wish.sparing;
+        let cost = if self.near { Cost::Nothing } else { cost };
+        let any = wish.bitrate_kbps == 0 && wish.level.is_none();
+        let fine = self.quick && any && cost == Cost::Nothing;
         self.fine = fine.then(|| fine::kbps(wish.fps));
         let bitrate_kbps = self.fine.unwrap_or(wish.bitrate_kbps);
         log::info!(
-            "asking for {codec}, {bitrate_kbps} kbit/s at {} fps, {wish:?}",
+            "asking for {codec}, {bitrate_kbps} kbit/s at {} fps, data costs {cost:?}, {wish:?}",
             wish.fps
         );
+        if bitrate_kbps > 0 {
+            self.set_level(None);
+        }
+        // Before the rest, for that is what makes the host start.
+        self.asked = self.asked.wrapping_add(1);
+        self.send_control(&ControlMessage::Thrift(Thrift {
+            number: self.asked,
+            level: wish.level.unwrap_or(cost.best()),
+            automatic: wish.level.is_none(),
+        }));
         self.send_control(&ControlMessage::StreamStart(StreamConfig {
             codec: codec as u8,
             width: wish.width,
@@ -315,6 +448,25 @@ impl Session {
             audio: true,
             display_id: 0,
         }));
+    }
+
+    /// The host is at this level now.
+    fn set_level(&mut self, level: Option<(Level, bool)>) {
+        let before = std::mem::replace(&mut lock(&self.desk).health.level, level);
+        if before != level {
+            log::info!("level: {level:?}");
+        }
+    }
+
+    /// The host says which level it is at. The latest message counts.
+    fn take_level(&mut self, thrift: Thrift) {
+        let newer = |last: u16| thrift.number.wrapping_sub(last) as i16 > 0;
+        if !self.told.is_none_or(newer) {
+            return;
+        }
+        self.told = Some(thrift.number);
+        let chosen = self.fine.is_some() || lock(&self.desk).wish.bitrate_kbps > 0;
+        self.set_level((!chosen).then_some((thrift.level, thrift.automatic)));
     }
 
     /// This side cannot show `codec` after all, so it is to be a `simpler` one.
@@ -350,16 +502,38 @@ impl Session {
         {
             self.line.packet(packet);
         }
-        let most = lock(&self.desk).health.sent.map_or(0, |s| s.bitrate_kbps);
-        let (now, rtt) = (self.transport.now_us(), self.transport.least_rtt_us());
+        let (now, mut rtt) = (self.transport.now_us(), self.transport.least_rtt_us());
+        if !self.strayed && self.transport.answered_us() == 0 {
+            rtt = rtt.max(self.handshake_us);
+        }
+        let (most, wish, cost) = {
+            let desk = lock(&self.desk);
+            let level = desk.health.level.map(|l| l.0);
+            let waiting = level.is_none() && self.fine.is_none() && desk.wish.bitrate_kbps == 0;
+            let pace = input_pace(level, rtt);
+            self.outbox.set_pace(if waiting {
+                pace.max(DEFAULT_INPUT_PACE_US)
+            } else {
+                pace
+            });
+            let sent = desk.health.sent;
+            (sent.map_or(0, |s| s.bitrate_kbps), desk.wish, desk.cost)
+        };
+        let best = if self.near { Cost::Nothing } else { cost }.best();
+        self.line.begin_with(match wish.bitrate_kbps {
+            0 => first_kbps(wish.level.unwrap_or(best)),
+            _ => f64::INFINITY,
+        });
         // The way that it began with has been tried out. A busy PC may take longer to
         // answer later on, that does not matter there.
         let quick = !self.strayed || rtt <= fine::QUICK_US.into();
         if self.moved.is_some_and(|at| at.elapsed() >= SETTLED) {
             self.moved = None;
-            if !self.quick && quick {
-                // Somebody has plugged in a cable. That is worth a short break.
-                self.quick = true;
+            if self.near != quick {
+                // Somebody has plugged in a cable, which is worth a short break. Or it
+                // is gone, and then the data may cost something.
+                self.near = quick;
+                self.quick |= quick;
                 lock(&self.desk).changed = true;
             }
         }
@@ -389,6 +563,7 @@ impl Session {
     /// Ask for a keyframe. A host that knows which frame was `lost` can tell
     /// whether it has already sent one since.
     fn ask_for_keyframe(&mut self, lost: Option<u32>) {
+        log::debug!("asking for a keyframe, lost picture: {lost:?}");
         self.send_control(&match lost {
             Some(frame) => ControlMessage::FrameLost {
                 first_frame: frame,
@@ -479,16 +654,17 @@ impl Session {
             }
 
             self.outbox.answered(self.transport.answered_us());
-            let fresh = outbox::batches(input.map(|rx| rx.try_iter()).into_iter().flatten());
+            let now = self.now_us();
+            let fresh = self
+                .outbox
+                .collect(input.map(|rx| rx.try_iter()).into_iter().flatten(), now);
             if !fresh.is_empty() {
                 for events in fresh {
                     self.outbox.add(events);
                     self.send_input();
                 }
                 last_send = Instant::now();
-            } else if self.outbox.is_due(self.now_us())
-                || last_send.elapsed() >= Duration::from_secs(1)
-            {
+            } else if self.outbox.is_due(now) || last_send.elapsed() >= Duration::from_secs(1) {
                 self.send_input();
                 last_send = Instant::now();
             }
@@ -500,9 +676,10 @@ impl Session {
             let _ = self.transport.sender().poll(now);
 
             // Woken by the receive thread or new input; the timeout only paces
-            // the keepalive.
-            let wait = if self.outbox.waits() { 15 } else { 50 };
-            for event in self.transport.wait_events(Duration::from_millis(wait)) {
+            // the keepalive and input that goes out later.
+            let rest = self.outbox.rest(now).map(|us| us.max(1_000));
+            let wait = rest.unwrap_or(50_000).min(50_000);
+            for event in self.transport.wait_events(Duration::from_micros(wait)) {
                 match event {
                     TransportEvent::VideoFrame(frame) => {
                         summary.frames += 1;
@@ -604,6 +781,10 @@ impl Session {
                                 }
                                 new
                             }
+                            Ok(ControlMessage::Thrift(thrift)) => {
+                                self.take_level(thrift);
+                                false
+                            }
                             Ok(ControlMessage::Pointer(pointer)) => pointers.changed(pointer),
                             Ok(ControlMessage::PointerShape(part)) => pointers.shape(part),
                             _ => false,
@@ -622,7 +803,7 @@ impl Session {
             if silence >= CONNECT_TIMEOUT && silence >= start.elapsed() {
                 return Err(Error::Timeout);
             }
-            if silence >= LOST_TIMEOUT {
+            if silence >= session_timeout(LOST_TIMEOUT, self.transport.rtt_us()) {
                 return Err(Error::closed("no more packets from the host"));
             }
         }
@@ -642,5 +823,42 @@ impl Session {
             std::thread::sleep(Duration::from_millis(20));
         }
         self.transport.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_menus_keep_a_rate_or_a_level_as_one_number() {
+        let taken = |number| {
+            let quality = Quality::default().taking(number);
+            (quality.bitrate_kbps, quality.level)
+        };
+        assert_eq!(taken(0), (0, None));
+        assert_eq!(taken(20), (20_000, None));
+        assert_eq!(taken(-1), (0, Some(Level::Saving)));
+        let mut levels: Vec<_> = (-5..0).filter_map(|number| taken(number).1).collect();
+        levels.sort();
+        assert_eq!(levels, Level::ALL);
+        // From a newer version of the app, or nonsense.
+        assert_eq!(taken(i32::MIN), (0, Some(Level::Quality)));
+        assert_eq!(taken(i32::MAX), (200_000, None));
+    }
+
+    #[test]
+    fn a_long_round_trip_limits_movement_even_at_full_quality() {
+        assert_eq!(input_pace(Some(Level::Quality), 2_000), 0);
+        assert_eq!(input_pace(Some(Level::Quality), 100_000), 20_000);
+        assert_eq!(input_pace(None, 100_000), 20_000);
+        assert_eq!(input_pace(Some(Level::Ultra), 100_000), 33_000);
+        assert_eq!(input_pace(Some(Level::Extreme), 100_000), 50_000);
+    }
+
+    #[test]
+    fn where_data_is_dear_there_is_less_of_it_at_best() {
+        let best = [0, 1, 2].map(|number| Cost::from_number(number).best());
+        assert_eq!(best, [Level::Quality, Level::Ultra, Level::Extreme]);
     }
 }

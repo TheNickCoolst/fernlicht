@@ -15,8 +15,9 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use sr_core::{Codec, EncodedFrame, Error, Result};
+use sr_core::{Codec, EncodedFrame, Error, Level, Result};
 
+use crate::level::allowance;
 use crate::pipeline::{mono_us, VideoLink};
 use crate::tuning::LONG_GOP_SECONDS;
 
@@ -254,27 +255,57 @@ struct Quality {
     finest: u8,
     /// Constant-quality target (`-cq`) where nobody chose a data rate.
     usual: u8,
-    /// The same for [`OURS`].
-    ours: Ours,
+    /// How [`OURS`] encodes at each [`Level`], see [`LEVEL_OPTIONS`].
+    ours: [&'static str; Level::ALL.len()],
+    /// Its `-move_edge`: how much coarser the edges are while something moves.
+    edge: u8,
 }
 
+/// What the numbers for a level are, apart from the pace.
+///
 /// What moves hides how coarse it is, what stands still does not. So our own
-/// ffmpeg makes a picture finer step by step while it stands still.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Ours {
-    /// Where nothing is known yet: the first picture and every keyframe.
-    first: u8,
-    still: u8,
-    step: u8,
-    /// More about pictures that move, otherwise they are like the first.
-    motion: &'static str,
-}
-
-/// Refresh detail more often on H.264 and HEVC. AV1 can use a longer
-/// period with smaller penalties on intermediate frames and at the edges.
-const H264_MOTION: &str = "-move_cq 28 -move_period 6 -move_weak 3 -move_edge 4";
-const HEVC_MOTION: &str = "-move_cq 29 -move_period 6 -move_weak 2 -move_edge 4";
-const AV1_MOTION: &str = "-move_cq 37 -move_period 12 -move_weak 7 -move_edge 6";
+/// ffmpeg begins with `cq` and makes a picture finer step by step while it stands
+/// still. While something moves only one picture of a few is good, and those in
+/// between are coarser and live on it. How much data that takes can be told in
+/// advance: 7 more halve a picture with AV1, 6 more with the others.
+const LEVEL_OPTIONS: [&str; 6] = [
+    "-cq",
+    "-still_cq",
+    "-still_step",
+    "-move_cq",
+    "-move_period",
+    "-move_weak",
+];
+/// The two best levels differ only in what happens between two good pictures. The
+/// third one has fewer good ones and does not sharpen each line that scrolls by.
+/// The last two are coarser all over, and have fewer pictures.
+const AV1_LEVELS: [&str; 5] = [
+    "37/27/5/37/6/3",
+    "37/27/5/37/12/7",
+    "37/30/5/37/20/13.5",
+    "42/32/5/43/15/13",
+    "48/36/6/50/20/12",
+];
+/// Older codecs show the difference between good and weak pictures sooner.
+const HEVC_LEVELS: [&str; 5] = [
+    "28/20/3/28/4/1",
+    "29/20/3/29/6/2",
+    "29/24/4/29/12/7",
+    "33/27/4/34/15/7",
+    "39/31/5/40/20/8",
+];
+const H264_LEVELS: [&str; 5] = [
+    "27/21/3/27/4/1",
+    "28/22/3/28/6/3",
+    "28/25/3/28/12/8",
+    "33/28/4/34/15/8",
+    "38/31/5/39/20/8",
+];
+/// How sharp AV1 makes what stands still at the two best levels, and in which
+/// steps. Larger ones are enough where more pictures come, or where the encoder
+/// takes less time for each.
+const AV1_STILL: &str = "/27/5/";
+const AV1_STILL_FAST: &str = "/24/7/";
 
 /// How much data the pictures may take.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -284,9 +315,40 @@ pub struct DataRate {
     /// True for a chosen rate, including the viewer's fine mode. A network
     /// ceiling by itself must leave automatic quality enabled.
     pub spend: bool,
+    /// Applies only to automatic rates.
+    pub level: Level,
 }
 
 impl DataRate {
+    /// For encoders that know nothing but a data rate: what `level` leaves of this
+    /// one, which is for `fps` pictures a second.
+    pub(crate) fn at_level(self, fps: u32) -> DataRate {
+        if self.spend {
+            return self;
+        }
+        // Per picture.
+        let percent = match self.level {
+            Level::Quality => 130,
+            Level::Balanced => 100,
+            Level::Saving => 55,
+            Level::Ultra => 44,
+            Level::Extreme => 25,
+        };
+        let kbps = u64::from(self.kbps) * percent * u64::from(self.paced(fps));
+        DataRate {
+            kbps: (kbps / 100 / u64::from(fps.max(1))).max(300) as u32,
+            ..self
+        }
+    }
+
+    /// How many of `fps` pictures a second there are at its level.
+    pub(crate) fn paced(self, fps: u32) -> u32 {
+        match allowance(self.level).pace {
+            pace if pace > 0 && !self.spend => fps.min(pace),
+            _ => fps,
+        }
+    }
+
     /// Prefer 100 ms of buffering. At low rates the usual 500 kbit allowance
     /// for keyframes could queue over a second. Cap it at 250 ms or one frame.
     fn buffer_kbit(self, fps: u32) -> u32 {
@@ -330,12 +392,8 @@ const RECIPES: [Recipe; 8] = [
         quality: Some(Quality {
             finest: 13,
             usual: 28,
-            ours: Ours {
-                first: 28,
-                still: 22,
-                step: 3,
-                motion: H264_MOTION,
-            },
+            ours: H264_LEVELS,
+            edge: 4,
         }),
         forced: "-forced-idr 1",
         on_gpu: true,
@@ -428,12 +486,8 @@ const BETTER: [Recipe; 2] = [
         quality: Some(Quality {
             finest: 13,
             usual: 29,
-            ours: Ours {
-                first: 29,
-                still: 20,
-                step: 3,
-                motion: HEVC_MOTION,
-            },
+            ours: HEVC_LEVELS,
+            edge: 4,
         }),
         forced: "-forced-idr 1",
         on_gpu: true,
@@ -451,12 +505,8 @@ const BETTER: [Recipe; 2] = [
         quality: Some(Quality {
             finest: 24,
             usual: 39,
-            ours: Ours {
-                first: 37,
-                still: 24,
-                step: 7,
-                motion: AV1_MOTION,
-            },
+            ours: AV1_LEVELS,
+            edge: 6,
         }),
         forced: "-forced-idr 1",
         on_gpu: true,
@@ -474,11 +524,13 @@ pub fn recipes_for(vendor: Vendor) -> Vec<&'static Recipe> {
 
 /// Features that actually worked in a trial encode. An older bundle may have
 /// motion controls for AV1 but only still-picture sharpening for H.264 and HEVC.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd)]
 enum Adaptation {
     Plain,
     Still,
     Motion,
+    /// The level can change while it runs.
+    Live,
 }
 
 /// How this machine's desktop is captured and encoded, found out by trying.
@@ -505,8 +557,10 @@ pub struct Ffmpeg {
     pub args: Vec<String>,
     /// Whether [`FfmpegStream::request_keyframe`] works with `args`.
     pub keyframes: bool,
-    /// Whether [`FfmpegStream::set_limit`] does.
+    /// Whether it takes a limit from [`FfmpegStream::steer`].
     pub limits: bool,
+    /// If it also takes a level from there: what to tell it for each.
+    pub levels: Option<[String; Level::ALL.len()]>,
     /// It needs little of the processor, so it may go before everything else.
     pub urgent: bool,
     /// The display it captures, if that yields a picture only when something
@@ -524,8 +578,18 @@ impl Ffmpeg {
             args: args.split_whitespace().map(String::from).collect(),
             keyframes: has(CLOCK_FILTER) && has(KEYFRAME_AT_JUMP),
             limits: has(LIMIT_FILTER),
+            levels: None,
             urgent: false,
             display: None,
+        }
+    }
+
+    /// What its encoder has to know at a `limit` in kbit/s, 0 for none, and at
+    /// this level.
+    fn told(&self, limit: u32, level: Level) -> String {
+        match &self.levels {
+            Some(levels) => format!("{limit}/{}", levels[level as usize]),
+            None => limit.to_string(),
         }
     }
 }
@@ -620,6 +684,11 @@ impl Setup {
         self.recipe(best).codec
     }
 
+    /// Whether a running encoder can follow the viewer's network limit.
+    pub(crate) fn takes_limits(&self, best: Codec) -> bool {
+        self.adaptation[self.codec(best) as usize] != Adaptation::Plain
+    }
+
     /// Capture `display` at `fps`, shrunk to `size` if there is one, for a
     /// client that knows `codec`. With the mouse `pointer`, unless the client draws
     /// that itself.
@@ -632,9 +701,16 @@ impl Setup {
         size: Option<(u32, u32)>,
         pointer: bool,
     ) -> Ffmpeg {
-        let fps = fps.max(1);
-        let kbps = rate.kbps;
         let recipe = self.recipe(codec);
+        let mode = self.adaptation[recipe.codec as usize];
+        let wanted_fps = fps.max(1);
+        // The others only get as many pictures as they are to encode.
+        let live = mode == Adaptation::Live && !rate.spend;
+        let fps = if live {
+            wanted_fps
+        } else {
+            rate.paced(wanted_fps)
+        };
         let in_capture = size.filter(|_| self.scaler == Some(IN_CAPTURE));
         let filter = self.scaler.filter(|&s| s != IN_CAPTURE);
         let scale = size.zip(filter).map(|((w, h), scaler)| {
@@ -670,7 +746,6 @@ impl Setup {
             filters.push(CLOCK_FILTER);
             keyframes = format!("{} {KEYFRAME_AT_JUMP}", recipe.forced);
         }
-        let mode = self.adaptation[recipe.codec as usize];
         let limits = mode != Adaptation::Plain;
         if limits {
             filters.push(LIMIT_FILTER);
@@ -682,55 +757,78 @@ impl Setup {
         };
         // A little more work per frame saves bits on scrolling text. Keep the
         // faster preset at high frame rates and for a client's explicit rate.
-        let (preset, quality) = match (recipe.encoder, recipe.quality) {
-            ("av1_nvenc", Some(mut q))
-                if mode == Adaptation::Motion && !rate.spend && fps <= 60 =>
-            {
-                q.ours.still = 27;
-                q.ours.step = 5;
-                ("-preset p5", Some(q))
-            }
-            ("av1_nvenc", q) => ("-preset p4", q),
-            (_, q) => ("", q),
+        let preset = match recipe.encoder {
+            "av1_nvenc" if mode >= Adaptation::Motion && !rate.spend && fps <= 60 => "-preset p5",
+            "av1_nvenc" => "-preset p4",
+            _ => "",
         };
-        let aim = match quality {
+        let level = rate.level as usize;
+        let mut kbps = rate.kbps;
+        let aim = match recipe.quality {
             // x264 can stop spending bits once the detail is there. The same
             // VBV cap below still applies to motion and to forced keyframes.
             None if recipe.encoder == "libx264" => {
-                format!("-crf {} -aq-mode 2", if rate.spend { 16 } else { 26 })
-            }
-            None => format!("-b:v {kbps}k"),
-            Some(q) if rate.spend => format!("-rc vbr -b:v {kbps}k -qmin {}", q.finest),
-            Some(Quality { ours: o, .. }) if mode != Adaptation::Plain => format!(
-                "-rc vbr -cq {} -b:v 0 -still_cq {} -still_step {} {}",
-                o.first,
-                o.still,
-                o.step,
-                if mode == Adaptation::Motion {
-                    o.motion
+                let crf = if rate.spend {
+                    16
                 } else {
-                    ""
+                    [24, 26, 29, 34, 40][level]
+                };
+                format!("-crf {crf} -aq-mode 2")
+            }
+            None => {
+                kbps = rate.at_level(wanted_fps).kbps;
+                format!("-b:v {kbps}k")
+            }
+            Some(q) if rate.spend => format!("-rc vbr -b:v {kbps}k -qmin {}", q.finest),
+            Some(q) if mode == Adaptation::Plain => {
+                let cq = q.usual + [0, 2, 5, 9, 14][level] - 2;
+                format!("-rc vbr -cq {cq} -b:v 0")
+            }
+            Some(q) => {
+                let values = self.values(recipe, q, fps, rate.level);
+                let mut aim = String::from("-rc vbr -b:v 0");
+                let known = if mode == Adaptation::Still { 3 } else { 6 };
+                for (name, value) in LEVEL_OPTIONS.iter().zip(values.split('/')).take(known) {
+                    aim += &format!(" {name} {value}");
                 }
-            ),
-            Some(q) => format!("-rc vbr -cq {} -b:v 0", q.usual),
+                if mode >= Adaptation::Motion {
+                    aim += &format!(" -move_edge {}", q.edge);
+                }
+                if live {
+                    aim += &format!(" -move_pace {}", allowance(rate.level).pace);
+                }
+                aim
+            }
         };
         let capture = self.capture.args(display, fps, in_capture, pointer);
+        let buffer = DataRate { kbps, ..rate }.buffer_kbit(fps);
         let args = format!(
             "{capture} {filter} -c:v {} {preset} {} {color} {keyframes} {aim} -maxrate {kbps}k \
-             -bufsize {}k -bf 0 -fps_mode passthrough -g {gop}",
-            recipe.encoder,
-            recipe.options,
-            rate.buffer_kbit(fps),
+             -bufsize {buffer}k -bf 0 -fps_mode passthrough -g {gop}",
+            recipe.encoder, recipe.options,
         );
+        let quality = recipe.quality.filter(|_| live);
         Ffmpeg {
             program: self.program.clone(),
             // None of the arguments contains a space.
             args: args.split_whitespace().map(String::from).collect(),
             keyframes: self.keyframes,
             limits,
+            levels: quality.map(|q| Level::ALL.map(|l| self.values(recipe, q, fps, l))),
             urgent: recipe.on_gpu,
             display: self.capture.only_changes.then_some(display),
         }
+    }
+
+    /// The numbers that [`OURS`] goes by at `level`: those of [`LEVEL_OPTIONS`]
+    /// and the pace.
+    fn values(&self, recipe: &Recipe, quality: Quality, fps: u32, level: Level) -> String {
+        let mut values = quality.ours[level as usize].to_string();
+        let old = self.adaptation[recipe.codec as usize] == Adaptation::Still;
+        if recipe.codec == Codec::Av1 && (fps > 60 || old) {
+            values = values.replacen(AV1_STILL, AV1_STILL_FAST, 1);
+        }
+        format!("{values}/{}", allowance(level).pace)
     }
 }
 
@@ -742,7 +840,7 @@ const PROGRAM: &str = if cfg!(windows) {
 
 /// The small ffmpeg that comes with this program, see
 /// `scripts/make-windows-ffmpeg.sh`. It knows only NVIDIA's encoders, and two
-/// things more than any other, see [`Ours`] and [`FfmpegStream::set_limit`].
+/// things more than any other, see [`LEVEL_OPTIONS`] and [`FfmpegStream::steer`].
 const OURS: &str = "fernlicht-ffmpeg.exe";
 
 fn is_ours(program: &Path) -> bool {
@@ -911,6 +1009,7 @@ const PROBE_FPS: u32 = 60;
 const PROBE_RATE: DataRate = DataRate {
     kbps: 10_000,
     spend: false,
+    level: Level::Balanced,
 };
 
 impl Setup {
@@ -923,7 +1022,7 @@ impl Setup {
     fn probe(&mut self, display: u32, recipe: &Recipe) -> Result<bool> {
         use Adaptation::*;
         let modes: &[Adaptation] = if is_ours(&self.program) && recipe.quality.is_some() {
-            &[Motion, Still, Plain]
+            &[Live, Motion, Still, Plain]
         } else {
             &[Plain]
         };
@@ -969,6 +1068,7 @@ fn find_pair(program: &Path, vendor: Vendor, display: u32) -> Result<Setup> {
                     program: program.to_path_buf(),
                     keyframes: false,
                     limits: false,
+                    levels: None,
                     urgent: false,
                     display: Some(display),
                 };
@@ -1070,7 +1170,8 @@ fn obeys(ffmpeg: &Ffmpeg) -> bool {
     }
     let (tx, frames) = std::sync::mpsc::channel();
     let (errors, _) = sync_channel(1);
-    let Ok(stream) = FfmpegStream::spawn(ffmpeg, 0, Watch(tx), errors) else {
+    let level = PROBE_RATE.level;
+    let Ok(stream) = FfmpegStream::spawn(ffmpeg, 0, level, Watch(tx), errors) else {
         return false;
     };
     // Let the first keyframe pass, but ask before a flat desktop can settle.
@@ -1096,13 +1197,13 @@ const RESTART_DELAY: Duration = Duration::from_millis(300);
 /// How long ffmpeg may fail to deliver pictures before the session ends.
 const RESTART_WINDOW: Duration = Duration::from_secs(30);
 
-/// Start ffmpeg writing FLV into a pipe, with `limit` for its very first picture
-/// already, see [`FfmpegStream::set_limit`].
-fn start(ffmpeg: &Ffmpeg, limit: u32) -> Result<(Child, ChildStdout)> {
+/// Start ffmpeg writing FLV into a pipe, with what it is `told` about its very
+/// first picture already, see [`Ffmpeg::told`].
+fn start(ffmpeg: &Ffmpeg, told: &str) -> Result<(Child, ChildStdout)> {
     let mut cmd = command(&ffmpeg.program);
     let mut args = ffmpeg.args.clone();
-    if ffmpeg.limits && limit > 0 {
-        let limited = LIMIT_FILTER.replace("value=0", &format!("value={limit}"));
+    if ffmpeg.limits {
+        let limited = LIMIT_FILTER.replace("value=0", &format!("value={told}"));
         for arg in &mut args {
             *arg = arg.replace(LIMIT_FILTER, &limited);
         }
@@ -1173,6 +1274,20 @@ pub struct Seen {
     delta_bytes: AtomicU32,
     /// Requests since the last keyframe. Capture must run until it arrives.
     asked: AtomicU32,
+    /// The current level's [`pace`](crate::level::Allowance::pace) and
+    /// [`touches`](crate::level::Allowance::touches), 0 for all there may be.
+    pace: AtomicU32,
+    touches: AtomicU32,
+    /// How often it became a better one, which what stands still has to show.
+    improved: AtomicU32,
+}
+
+impl Seen {
+    fn follow(&self, level: Level) {
+        let a = allowance(level);
+        self.pace.store(a.pace, Ordering::Relaxed);
+        self.touches.store(a.touches, Ordering::Relaxed);
+    }
 }
 
 /// Decides when a display that stands still has to be nudged, because only a
@@ -1188,12 +1303,14 @@ pub struct Stillness {
     /// Consecutive nudges that yielded almost no additional detail.
     tiny: u32,
     last_nudge: u64,
+    /// See [`Seen`].
+    improved: u32,
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
 impl Stillness {
     /// After a change, so many pictures follow fast: the encoder needs them to
-    /// make what now stands still sharp.
+    /// make what now stands still sharp. Sparing levels do with fewer.
     const FAST: u32 = 40;
     // NVENC can spend three small frames deciding to start sharpening.
     // Allow four more for its quality steps before using the final hide.
@@ -1209,12 +1326,24 @@ impl Stillness {
         let came = pictures.wrapping_sub(self.pictures);
         self.pictures = pictures;
         let since = now.saturating_sub(self.last_nudge);
+        let fast = match seen.touches.load(Ordering::Relaxed) {
+            0 => Self::FAST,
+            touches => touches,
+        };
+        // Between two pictures of a slow pace nothing stands still yet.
+        let pause = match seen.pace.load(Ordering::Relaxed) {
+            0 => 0,
+            pace => 1_000_000 / u64::from(pace) + 5_000,
+        };
+        let improved = seen.improved.load(Ordering::Relaxed);
         // A dropped nudge must not swallow a real change much later.
         if since >= 250_000 {
             self.open = 0;
         }
-        if came > self.open || seen.asked.load(Ordering::Relaxed) != 0 {
-            self.remaining = Self::FAST;
+        if came > self.open || seen.asked.load(Ordering::Relaxed) != 0 || improved != self.improved
+        {
+            self.improved = improved;
+            self.remaining = fast;
             self.tiny = 0;
         } else if came > 0 {
             let bytes = seen.delta_bytes.load(Ordering::Relaxed);
@@ -1227,7 +1356,7 @@ impl Stillness {
                 // A real edit can be captured together with the final hide.
                 // Only reopen an early stop, never extend the full budget.
                 if self.tiny == Self::SETTLED {
-                    self.remaining = Self::FAST;
+                    self.remaining = fast;
                 }
                 self.tiny = 0;
             }
@@ -1239,7 +1368,7 @@ impl Stillness {
                 return false;
             }
         } else {
-            if self.remaining == 0 || quiet < Self::FAST_US {
+            if self.remaining == 0 || quiet < pause.max(Self::FAST_US) {
                 return false;
             }
             self.remaining -= 1;
@@ -1313,8 +1442,9 @@ struct Running {
     /// How often the current ffmpeg's clock was put forward.
     jumps: u32,
     last_request: Option<Instant>,
-    /// In kbit/s, 0 without one.
-    limit: u32,
+    /// What the encoder knows, see [`Ffmpeg::told`].
+    told: String,
+    level: Level,
 }
 
 impl Running {
@@ -1338,8 +1468,7 @@ pub struct FfmpegStream {
     running: Arc<Mutex<Running>>,
     reader: Option<JoinHandle<()>>,
     seen: Arc<Seen>,
-    keyframes: bool,
-    limits: bool,
+    ffmpeg: Ffmpeg,
     #[cfg(windows)]
     _nudge: Option<crate::windows::Nudge>,
 }
@@ -1349,7 +1478,8 @@ const CLOCK_FILTER: &str = "setpts=PTS";
 /// See [`FfmpegStream::request_keyframe`]: a jump in time stands for a request.
 const KEYFRAME_AT_JUMP: &str = "-force_key_frames expr:gt(t-ld(0),0.4)+0*st(0,t)";
 /// The filter that tells the encoder with every picture what the network
-/// carries. Only [`OURS`] can take a new value and has encoders that listen.
+/// carries, and how good it is to be, see [`Ffmpeg::told`]. Only [`OURS`] can take
+/// a new value and has encoders that listen.
 const LIMIT_FILTER: &str = "metadata=add:key=limit:value=0";
 /// How far a request for a keyframe puts ffmpeg's clock forward, in seconds.
 /// A little more than [`KEYFRAME_AT_JUMP`] looks out for, which is well beyond
@@ -1367,18 +1497,21 @@ fn lock(running: &Mutex<Running>) -> MutexGuard<'_, Running> {
 }
 
 impl FfmpegStream {
-    /// Start `ffmpeg`, with a limit as for [`FfmpegStream::set_limit`]; errors end
-    /// up in `errors`.
+    /// Start `ffmpeg`, with a limit and a level as for [`FfmpegStream::steer`];
+    /// errors end up in `errors`.
     pub fn spawn(
         ffmpeg: &Ffmpeg,
         limit: u32,
+        level: Level,
         link: impl VideoLink + 'static,
         errors: SyncSender<Error>,
     ) -> Result<Self> {
-        let (child, mut stdout) = start(ffmpeg, limit)?;
+        let told = ffmpeg.told(limit, level);
+        let (child, mut stdout) = start(ffmpeg, &told)?;
         let running = Arc::new(Mutex::new(Running {
             child: Some(child),
-            limit,
+            told,
+            level,
             ..Running::default()
         }));
         let shared = Arc::clone(&running);
@@ -1386,17 +1519,19 @@ impl FfmpegStream {
             last_us: AtomicU64::new(mono_us()),
             ..Seen::default()
         });
+        if ffmpeg.levels.is_some() {
+            seen.follow(level);
+        }
         let mut pump = Pump {
             link,
             frame_id: 0,
             seen: Arc::clone(&seen),
         };
-        let (keyframes, limits) = (ffmpeg.keyframes, ffmpeg.limits);
         #[cfg(windows)]
         let nudge = ffmpeg
             .display
             .map(|display| crate::windows::Nudge::new(display, Arc::clone(&seen)));
-        let ffmpeg = ffmpeg.clone();
+        let own = ffmpeg.clone();
         let mut failed_since = None;
         let reader = std::thread::Builder::new()
             .name("sr-ffmpeg".into())
@@ -1435,7 +1570,7 @@ impl FfmpegStream {
                         return;
                     }
                     log::info!("{why}: starting it again");
-                    match start(&ffmpeg, running.limit) {
+                    match start(&own, &running.told) {
                         Ok((child, stdout)) => {
                             running.child = Some(child);
                             running.jumps = 0;
@@ -1457,11 +1592,15 @@ impl FfmpegStream {
             running,
             reader: Some(reader),
             seen,
-            keyframes,
-            limits,
+            ffmpeg: ffmpeg.clone(),
             #[cfg(windows)]
             _nudge: nudge,
         })
+    }
+
+    /// Whether there was a picture yet. The first one is a keyframe.
+    pub fn has_begun(&self) -> bool {
+        self.seen.pictures.load(Ordering::Relaxed) > 0
     }
 
     /// Have ffmpeg make a keyframe within about a tenth of a second.
@@ -1470,7 +1609,7 @@ impl FfmpegStream {
     /// while it runs, which lets the time jump by half a second, and a jump is
     /// what `-force_key_frames` looks out for.
     pub fn request_keyframe(&self) {
-        if !self.keyframes {
+        if !self.ffmpeg.keyframes {
             // Older encoders need input to reach their next periodic keyframe.
             self.seen.asked.store(1, Ordering::Relaxed);
             return;
@@ -1490,20 +1629,35 @@ impl FfmpegStream {
         running.tell(&format!("setpts -1 expr PTS+{ahead}/TB"));
     }
 
-    /// Have ffmpeg make its pictures take no more than this many kbit/s from the
-    /// next one on, or as much as they like with 0. Returns false if it can not.
-    pub fn set_limit(&self, kbps: u32) -> bool {
+    /// Have ffmpeg make its pictures take no more than `limit` kbit/s from the
+    /// next one on, or as much as they like with 0, and be as good as `level` says.
+    /// See [`FfmpegStream::takes_limits`] and [`FfmpegStream::takes_levels`] for
+    /// whether that does anything.
+    pub fn steer(&self, limit: u32, level: Level) {
+        let told = self.ffmpeg.told(limit, level);
         let mut running = lock(&self.running);
-        if self.limits && running.limit != kbps {
-            running.limit = kbps;
-            running.tell(&format!("metadata -1 value {kbps}"));
+        if !self.ffmpeg.limits || running.told == told {
+            return;
         }
-        self.limits
+        if self.takes_levels() && running.level != level {
+            self.seen.follow(level);
+            if level < running.level {
+                self.seen.improved.fetch_add(1, Ordering::Relaxed);
+            }
+            running.level = level;
+        }
+        running.tell(&format!("metadata -1 value {told}"));
+        running.told = told;
     }
 
-    /// Whether [`FfmpegStream::set_limit`] does anything.
+    /// Whether the data rate can be limited while it runs.
     pub fn takes_limits(&self) -> bool {
-        self.limits
+        self.ffmpeg.limits
+    }
+
+    /// Whether the level can change while it runs.
+    pub fn takes_levels(&self) -> bool {
+        self.ffmpeg.levels.is_some()
     }
 }
 
@@ -1518,6 +1672,91 @@ impl Drop for FfmpegStream {
         if let Some(reader) = self.reader.take() {
             let _ = reader.join();
         }
+    }
+}
+
+/// Optional NVENC SDK 13.0 flags for hardware sweeps and probe-gated tuning.
+///
+/// Defaults keep current behavior untouched until measured on target GPUs via
+/// `scripts/measure-windows-ffmpeg.ps1`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NvencTuning {
+    /// Emit non-reference P-frames (`-nonref_p 1`) so degraded frames do not
+    /// propagate artifacts into later frames.
+    pub nonref_p: bool,
+    /// Enable Spatial AQ (`-spatial-aq 1 -aq-strength <1..=15>`).
+    pub spatial_aq: Option<u8>,
+    /// Enable Temporal AQ (`-temporal-aq 1`).
+    pub temporal_aq: bool,
+    /// Number of forward reference frames (`-refs 1..=4` for AV1).
+    pub refs: Option<u8>,
+    /// Chroma QP offset (`-qp_cb_offset -12..=12`, applies to both U and V on AV1).
+    pub chroma_qp_offset: Option<i8>,
+}
+
+impl NvencTuning {
+    /// Render ffmpeg encoder arguments for the enabled fields.
+    pub fn to_args(self) -> Vec<String> {
+        let mut args = Vec::new();
+        if self.nonref_p {
+            args.extend(["-nonref_p".to_string(), "1".to_string()]);
+        }
+        if let Some(strength) = self.spatial_aq {
+            args.extend([
+                "-spatial-aq".to_string(),
+                "1".to_string(),
+                "-aq-strength".to_string(),
+                strength.clamp(1, 15).to_string(),
+            ]);
+        }
+        if self.temporal_aq {
+            args.extend(["-temporal-aq".to_string(), "1".to_string()]);
+        }
+        if let Some(refs) = self.refs {
+            args.extend(["-refs".to_string(), refs.clamp(1, 4).to_string()]);
+        }
+        if let Some(offset) = self.chroma_qp_offset {
+            args.extend([
+                "-qp_cb_offset".to_string(),
+                offset.clamp(-12, 12).to_string(),
+            ]);
+        }
+        args
+    }
+}
+
+#[cfg(test)]
+mod nvenc_tuning_tests {
+    use super::*;
+
+    #[test]
+    fn nvenc_tuning_renders_and_clamps_expected_flags() {
+        assert!(NvencTuning::default().to_args().is_empty());
+        let args = NvencTuning {
+            nonref_p: true,
+            spatial_aq: Some(99),
+            temporal_aq: true,
+            refs: Some(8),
+            chroma_qp_offset: Some(-20),
+        }
+        .to_args();
+        assert_eq!(
+            args,
+            [
+                "-nonref_p",
+                "1",
+                "-spatial-aq",
+                "1",
+                "-aq-strength",
+                "15",
+                "-temporal-aq",
+                "1",
+                "-refs",
+                "4",
+                "-qp_cb_offset",
+                "-12",
+            ]
+        );
     }
 }
 
@@ -1648,6 +1887,7 @@ mod tests {
             let rate = DataRate {
                 kbps: 18_000,
                 spend,
+                level: Level::Balanced,
             };
             let ffmpeg = setup.ffmpeg(codec, 1, 60, rate, size, true);
             assert_eq!(ffmpeg.program, setup.program);
@@ -1716,7 +1956,7 @@ mod tests {
         let h264_ours = args(&setup, None, false);
         assert!(
             h264_ours.contains(
-                " -rc vbr -cq 28 -b:v 0 -still_cq 22 -still_step 3 -move_cq 28 -move_period 6 \
+                " -rc vbr -b:v 0 -cq 28 -still_cq 22 -still_step 3 -move_cq 28 -move_period 6 \
              -move_weak 3 -move_edge 4 -maxrate 18000k "
             ),
             "{h264_ours}"
@@ -1725,7 +1965,7 @@ mod tests {
         let hevc_ours = args(&setup, None, false);
         assert!(
             hevc_ours.contains(
-                " -rc vbr -cq 29 -b:v 0 -still_cq 20 -still_step 3 -move_cq 29 -move_period 6 \
+                " -rc vbr -b:v 0 -cq 29 -still_cq 20 -still_step 3 -move_cq 29 -move_period 6 \
              -move_weak 2 -move_edge 4 -maxrate 18000k "
             ),
             "{hevc_ours}"
@@ -1741,7 +1981,7 @@ mod tests {
         setup.program = Path::new("here").join(OURS);
         setup.adaptation = [Adaptation::Motion; 3];
         let ours = args(&setup, None, false);
-        let rate = " -rc vbr -cq 37 -b:v 0 -still_cq 27 -still_step 5 -move_cq 37 -move_period 12 \
+        let rate = " -rc vbr -b:v 0 -cq 37 -still_cq 27 -still_step 5 -move_cq 37 -move_period 12 \
                     -move_weak 7 -move_edge 6 -maxrate 18000k ";
         assert!(ours.contains(rate), "{ours}");
         assert!(ours.contains("av1_nvenc -preset p5 "));
@@ -1787,6 +2027,7 @@ mod tests {
         let rate = DataRate {
             kbps: 4_000,
             spend: false,
+            level: Level::Balanced,
         };
         for (fps, preset, still) in [
             (30, "p5", "27 -still_step 5"),
@@ -1808,9 +2049,156 @@ mod tests {
         assert!(legacy.contains("-preset p4 ") && !legacy.contains("-move_cq"));
     }
 
+    /// On a machine with an NVIDIA card and our own ffmpeg.
+    fn ours_with(adaptation: Adaptation) -> Setup {
+        Setup {
+            program: OURS.into(),
+            capture: &CAPTURES[0],
+            recipe: &RECIPES[0],
+            better: [Some(&BETTER[0]), Some(&BETTER[1])],
+            adaptation: [adaptation; 3],
+            keyframes: true,
+            scaler: None,
+        }
+    }
+
+    #[test]
+    fn a_level_is_the_same_at_the_start_and_later() {
+        let setup = ours_with(Adaptation::Live);
+        for codec in [Codec::H264, Codec::Hevc, Codec::Av1] {
+            for (fps, preset, still) in [(60, "p5", "27"), (120, "p4", "24")] {
+                for level in Level::ALL {
+                    let rate = DataRate {
+                        kbps: 18_000,
+                        spend: false,
+                        level,
+                    };
+                    let ffmpeg = setup.ffmpeg(codec, 0, fps, rate, None, true);
+                    let args = ffmpeg.args.join(" ");
+                    let values = &ffmpeg.levels.as_ref().unwrap()[level as usize];
+                    let mut numbers = values.split('/');
+                    for name in LEVEL_OPTIONS.iter().chain(&["-move_pace"]) {
+                        let option = format!(" {name} {} ", numbers.next().unwrap());
+                        assert!(args.contains(&option), "{option} in {args}");
+                    }
+                    assert_eq!(numbers.next(), None);
+                    assert_eq!(ffmpeg.told(1_500, level), format!("1500/{values}"));
+                    // No picture is left out before the encoder can decide.
+                    assert!(args.contains(&format!("-r {fps} ")));
+                    if codec == Codec::Av1 {
+                        assert!(args.contains(&format!("av1_nvenc -preset {preset} ")));
+                        if level <= Level::Balanced {
+                            assert!(args.contains(&format!("-still_cq {still} ")));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn each_level_takes_a_good_deal_less_than_the_one_before() {
+        // How large pictures are on average while something moves: so much more
+        // on the codec's scale halves one.
+        let size = |values: &str, half: f64| {
+            let v: Vec<f64> = values.split('/').map(|v| v.parse().unwrap()).collect();
+            let (good, period, weak) = (v[3], v[4], v[5]);
+            assert!(v[1] < v[0] && v[0] <= good, "{values}");
+            assert!(good + weak <= if half > 6.0 { 63.0 } else { 51.0 });
+            let of = |quality: f64| (-quality / half).exp2();
+            (of(good) + (period - 1.0) * of(good + weak)) / period
+        };
+        for (levels, half) in [(AV1_LEVELS, 7.0), (HEVC_LEVELS, 6.0), (H264_LEVELS, 6.0)] {
+            let sizes = levels.map(|l| size(l, half));
+            for (i, pair) in sizes.windows(2).enumerate() {
+                let share = pair[1] / pair[0];
+                assert!((0.4..0.85).contains(&share), "{half} {i}: {share}");
+            }
+            let least = sizes[4] / sizes[1];
+            assert!((0.1..0.2).contains(&least), "{half}: {least}");
+        }
+        // Measured on an RTX 5070: 9.11, 6.34 and 3.48 Mbit/s.
+        let av1 = AV1_LEVELS.map(|l| size(l, 7.0));
+        assert!((av1[0] / av1[1] - 9.11 / 6.34).abs() < 0.03);
+        assert!((av1[2] / av1[1] - 3.48 / 6.34).abs() < 0.03);
+    }
+
+    #[test]
+    fn encoders_that_cannot_change_the_level_start_with_it() {
+        let args = |setup: &Setup, codec, spend, level| {
+            let rate = DataRate {
+                kbps: 15_000,
+                spend,
+                level,
+            };
+            let ffmpeg = setup.ffmpeg(codec, 0, 60, rate, None, true);
+            assert_eq!(setup.takes_limits(codec), ffmpeg.limits);
+            assert_eq!(ffmpeg.levels, None);
+            assert_eq!(ffmpeg.told(700, Level::Ultra), "700");
+            ffmpeg.args.join(" ")
+        };
+        // An older bundle still has all numbers but the pace.
+        let motion = args(
+            &ours_with(Adaptation::Motion),
+            Codec::Av1,
+            false,
+            Level::Ultra,
+        );
+        assert!(motion.contains("-move_cq 43 -move_period 15 -move_weak 13 -move_edge 6 "));
+        assert!(!motion.contains("-move_pace") && motion.contains("-r 30 "));
+        let still = args(
+            &ours_with(Adaptation::Still),
+            Codec::Av1,
+            false,
+            Level::Extreme,
+        );
+        assert!(still.contains("-cq 48 -still_cq 36 -still_step 6 -maxrate"));
+        assert!(still.contains("-r 20 "));
+        // Any other ffmpeg.
+        let mut setup = ours_with(Adaptation::Plain);
+        let of = |setup: &Setup, codec| Level::ALL.map(|l| args(setup, codec, false, l));
+        for (args, cq) in of(&setup, Codec::Av1).iter().zip([37, 39, 42, 46, 51]) {
+            assert!(
+                args.contains(&format!("-rc vbr -cq {cq} -b:v 0 ")),
+                "{args}"
+            );
+        }
+        // Encoders that know only a data rate.
+        (setup.recipe, setup.better) = (&RECIPES[1], [None; 2]);
+        let rates = [
+            (19_500, 60),
+            (15_000, 60),
+            (8_250, 60),
+            (3_300, 30),
+            (1_250, 20),
+        ];
+        for (args, (kbps, fps)) in of(&setup, Codec::H264).iter().zip(rates) {
+            let rate = format!("-b:v {kbps}k -maxrate {kbps}k ");
+            assert!(args.contains(&rate) && args.contains(&format!("-r {fps} ")));
+        }
+        setup.recipe = RECIPES.iter().find(|r| r.encoder == "libx264").unwrap();
+        for (args, crf) in of(&setup, Codec::H264).iter().zip([24, 26, 29, 34, 40]) {
+            assert!(args.contains(&format!("-crf {crf} ")), "{args}");
+        }
+        // A chosen rate is used as it is, whatever the encoder.
+        for adaptation in [Adaptation::Live, Adaptation::Plain] {
+            let mut setup = ours_with(adaptation);
+            for recipe in [&RECIPES[0], &RECIPES[1], setup.recipe] {
+                (setup.recipe, setup.better) = (recipe, [None; 2]);
+                let all = Level::ALL.map(|l| args(&setup, Codec::H264, true, l));
+                assert!(all[0].contains("-b:v 15000k") && all[0].contains("-r 60 "));
+                assert!(all.iter().all(|a| *a == all[0]));
+            }
+        }
+    }
+
     #[test]
     fn a_low_ceiling_keeps_the_buffer_short() {
-        let rate = |kbps| DataRate { kbps, spend: false };
+        let rate = |kbps| DataRate {
+            kbps,
+            spend: false,
+            level: Level::Balanced,
+        };
         assert_eq!(rate(400).buffer_kbit(60), 100);
         assert_eq!(rate(400).buffer_kbit(2), 200);
         assert_eq!(rate(3_000).buffer_kbit(60), 500);
@@ -1952,6 +2340,7 @@ mod tests {
                 let rate = DataRate {
                     kbps: 9_000,
                     spend: false,
+                    level: Level::Balanced,
                 };
                 let ffmpeg = setup.ffmpeg(best, 0, 60, rate, None, true);
                 let codec = setup.codec(best);
@@ -2047,7 +2436,7 @@ mod tests {
                 *) exit 0 ;;
             esac
             case "$*" in
-                *h264_nvenc*move_cq*) exit 1 ;; # an old binary can fail silently
+                *move_pace*|*h264_nvenc*move_cq*) exit 1 ;; # an old binary can fail silently
                 *gfxcapture*|*dup_frames=0*|*hevc_nvenc*still_cq*)
                     echo "unsupported arguments" >&2
                     exit 1 ;;
@@ -2070,7 +2459,8 @@ mod tests {
         assert!(!hevc.limits);
         assert!(hevc.args.join(" ").contains("-cq 29 -b:v 0 -maxrate"));
         let av1 = setup.trial(Codec::Av1, 0, None);
-        assert!(av1.limits && av1.args.join(" ").contains(AV1_MOTION));
+        let motion = "-move_cq 37 -move_period 12 -move_weak 7 -move_edge 6 ";
+        assert!(av1.limits && av1.levels.is_none() && av1.args.join(" ").contains(motion));
     }
 
     #[cfg(unix)]
@@ -2080,6 +2470,7 @@ mod tests {
             args: args.split_whitespace().map(String::from).collect(),
             keyframes,
             limits: false,
+            levels: None,
             urgent: false,
             display: None,
         }
@@ -2089,10 +2480,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_real_ffmpeg_makes_keyframes_on_request() {
-        let program = find_program(None);
-        if Command::new(&program).arg("-version").output().is_err() {
+        let Some(program) = installed() else {
             return;
-        }
+        };
         let args = |force: &str| {
             format!(
                 "-re -f lavfi -i testsrc2=rate=60:size=320x240 -vf setpts=PTS -c:v libx264 \
@@ -2118,8 +2508,9 @@ mod tests {
         let program = fake_ffmpeg("restart", script);
         let (tx, frames) = std::sync::mpsc::channel();
         let (err_tx, errors) = std::sync::mpsc::sync_channel(4);
-        let stream = FfmpegStream::spawn(&ffmpeg(&program, "", false), 0, Collect(tx), err_tx)
-            .expect("spawn");
+        let level = Level::default();
+        let ffmpeg = ffmpeg(&program, "", false);
+        let stream = FfmpegStream::spawn(&ffmpeg, 0, level, Collect(tx), err_tx).expect("spawn");
         for id in 0..3 {
             let got = frames.recv_timeout(Duration::from_secs(10));
             assert_eq!(got, Ok(id), "frame ids go on across restarts");
@@ -2133,9 +2524,9 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_limit_applies_at_once_and_after_a_restart() {
+    fn a_limit_and_a_level_apply_at_once_and_after_a_restart() {
         // One P frame, then a line from the host, then the program ends.
-        let script = "echo \"$*\" | grep -o 'value=[0-9]*' >> \"$0.heard\"
+        let script = "echo \"$*\" | grep -o 'value=[0-9/]*' >> \"$0.heard\"
                       printf 'FLV\\001\\001\\000\\000\\000\\011\\000\\000\\000\\000'\n\
                       printf '\\011\\000\\000\\012\\000\\000\\000\\000\\000\\000\\000'\n\
                       printf '\\047\\001\\000\\000\\000\\000\\000\\000\\001\\101'\n\
@@ -2143,32 +2534,50 @@ mod tests {
                       if read -r line; then printf '%s\\n' \"$line\" >> \"$0.heard\"; fi";
         let program = fake_ffmpeg("limit", script);
         let heard = PathBuf::from(format!("{}.heard", program.display()));
-        let mut able = Ffmpeg {
-            limits: true,
-            ..ffmpeg(&program, "", false)
-        };
-        able.args.push(format!("-vf {LIMIT_FILTER}"));
-        let (tx, frames) = std::sync::mpsc::channel();
-        let (err_tx, _errors) = std::sync::mpsc::sync_channel(4);
-        let stream = FfmpegStream::spawn(&able, 4_000, Collect(tx), err_tx).expect("spawn");
-        frames
-            .recv_timeout(Duration::from_secs(10))
-            .expect("a frame");
-        assert!(stream.set_limit(3_000));
-        frames
-            .recv_timeout(Duration::from_secs(10))
-            .expect("a frame of the next run");
-        drop(stream);
-        let all = std::fs::read_to_string(&heard).expect("commands");
-        assert_eq!(all, "value=4000\ncmetadata -1 value 3000\nvalue=3000\n");
-        let _ = std::fs::remove_file(heard);
+        let names = ["7/1", "7/2", "7/3", "4/30", "5/20"].map(String::from);
+        for (levels, expected) in [
+            (None, ["4000", "3000", "3000"]),
+            (Some(names), ["4000/7/2", "3000/5/20", "3000/5/20"]),
+        ] {
+            let mut able = Ffmpeg {
+                limits: true,
+                levels,
+                ..ffmpeg(&program, "", false)
+            };
+            able.args.push(format!("-vf {LIMIT_FILTER}"));
+            let (tx, frames) = std::sync::mpsc::channel();
+            let (err_tx, _errors) = std::sync::mpsc::sync_channel(4);
+            let level = Level::Balanced;
+            let stream =
+                FfmpegStream::spawn(&able, 4_000, level, Collect(tx), err_tx).expect("spawn");
+            frames
+                .recv_timeout(Duration::from_secs(10))
+                .expect("a frame");
+            assert!(stream.takes_limits());
+            assert_eq!(stream.takes_levels(), able.levels.is_some());
+            stream.steer(4_000, level);
+            stream.steer(3_000, Level::Extreme);
+            frames
+                .recv_timeout(Duration::from_secs(10))
+                .expect("a frame of the next run");
+            drop(stream);
+            let all = std::fs::read_to_string(&heard).expect("commands");
+            let [first, then, again] = expected;
+            let expected = format!("value={first}\ncmetadata -1 value {then}\nvalue={again}\n");
+            assert_eq!(all, expected);
+            let _ = std::fs::remove_file(&heard);
+        }
 
         // Any other program goes its own way.
         let (tx, _frames) = std::sync::mpsc::channel();
         let (err_tx, _errors) = std::sync::mpsc::sync_channel(4);
-        let stream = FfmpegStream::spawn(&ffmpeg(&program, "", false), 0, Collect(tx), err_tx)
-            .expect("spawn");
-        assert!(!stream.set_limit(3_000));
+        let other = ffmpeg(&program, "", false);
+        let stream =
+            FfmpegStream::spawn(&other, 0, Level::Ultra, Collect(tx), err_tx).expect("spawn");
+        assert!(!stream.takes_limits() && !stream.takes_levels());
+        stream.steer(3_000, Level::Extreme);
+        assert!(!heard.exists() || !std::fs::read_to_string(&heard).unwrap().contains("3000"));
+        let _ = std::fs::remove_file(heard);
         let _ = std::fs::remove_file(program);
     }
 
@@ -2194,8 +2603,9 @@ mod tests {
         );
         let (tx, _frames) = std::sync::mpsc::channel();
         let (err_tx, errors) = std::sync::mpsc::sync_channel(4);
-        let _stream = FfmpegStream::spawn(&ffmpeg(&program, "", false), 0, Collect(tx), err_tx)
-            .expect("spawn");
+        let other = ffmpeg(&program, "", false);
+        let level = Level::default();
+        let _stream = FfmpegStream::spawn(&other, 0, level, Collect(tx), err_tx).expect("spawn");
         assert!(errors.recv_timeout(Duration::from_secs(10)).is_ok());
         let _ = std::fs::remove_file(program);
     }

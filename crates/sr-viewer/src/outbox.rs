@@ -45,9 +45,26 @@ struct Kept {
     answers: u32,
 }
 
+/// What is held down on a gamepad: buttons and the two triggers.
+type Held = (u32, bool, bool);
+
+fn held(state: &GamepadState) -> Held {
+    let pulled = |axis: usize| state.axes[axis] >= PULLED;
+    (
+        state.buttons,
+        pulled(GamepadState::AXIS_LEFT_TRIGGER),
+        pulled(GamepadState::AXIS_RIGHT_TRIGGER),
+    )
+}
+
 /// What the host may not have yet.
 #[derive(Default)]
 pub struct Outbox {
+    /// Movement-only events waiting to coalesce, when they last went out, and
+    /// the minimum gap between movement-only packets (0 sends immediately).
+    waiting: Vec<InputEvent>,
+    fresh_us: u64,
+    pace_us: u64,
     /// Number of the last packet, and when it went out.
     number: u32,
     sent_us: u64,
@@ -60,10 +77,48 @@ pub struct Outbox {
     /// The mouse was last put here, and with which packet.
     pointer: Option<(InputEvent, u32)>,
     /// What is held down on each gamepad.
-    pads: Vec<(u8, (u32, bool, bool))>,
+    pads: Vec<(u8, Held)>,
 }
 
 impl Outbox {
+    /// Minimum interval in microseconds between movement-only packets.
+    /// Buttons, keys, and state transitions always bypass the wait.
+    pub fn set_pace(&mut self, us: u64) {
+        self.pace_us = us;
+    }
+
+    /// Queue `new` events, returning batches ready to send now. When every
+    /// pending event is pure movement and `pace_us` has not elapsed, returns
+    /// empty so consecutive moves coalesce into one packet.
+    pub fn collect(
+        &mut self,
+        new: impl Iterator<Item = InputEvent>,
+        now: u64,
+    ) -> Vec<Vec<InputEvent>> {
+        self.waiting.extend(new);
+        if self.waiting.is_empty()
+            || self.pause(now) > 0 && self.waiting.iter().all(|e| self.moves(e))
+        {
+            return Vec::new();
+        }
+        self.fresh_us = now;
+        batches(self.waiting.drain(..))
+    }
+
+    /// How long until movements may go out again.
+    fn pause(&self, now: u64) -> u64 {
+        (self.fresh_us + self.pace_us).saturating_sub(now)
+    }
+
+    /// How long nothing has to be done, if nothing else happens.
+    pub fn rest(&self, now: u64) -> Option<u64> {
+        let moves = (!self.waiting.is_empty()).then(|| self.pause(now));
+        let repeat = self
+            .waits()
+            .then(|| (self.sent_us + self.patience()).saturating_sub(now));
+        moves.into_iter().chain(repeat).min()
+    }
+
     /// Take in new events, not more than [`batches`] allows. They have to go out
     /// with [`Outbox::packet`] before there can be more.
     pub fn add(&mut self, mut events: Vec<InputEvent>) {
@@ -104,7 +159,8 @@ impl Outbox {
         }
     }
 
-    fn matters(&mut self, event: &InputEvent) -> bool {
+    /// Whether that is only a movement, so that what comes later makes up for it.
+    fn moves(&self, event: &InputEvent) -> bool {
         match event {
             InputEvent::MouseMoveAbs { .. }
             | InputEvent::MouseMoveRel { .. }
@@ -112,24 +168,21 @@ impl Outbox {
             | InputEvent::Touch {
                 phase: sr_core::TouchPhase::Move,
                 ..
-            } => false,
-            InputEvent::Gamepad { id, state } => {
-                let pulled = |axis: usize| state.axes[axis] >= PULLED;
-                let held = (
-                    state.buttons,
-                    pulled(GamepadState::AXIS_LEFT_TRIGGER),
-                    pulled(GamepadState::AXIS_RIGHT_TRIGGER),
-                );
-                match self.pads.iter_mut().find(|pad| pad.0 == *id) {
-                    Some(pad) => std::mem::replace(&mut pad.1, held) != held,
-                    None => {
-                        self.pads.push((*id, held));
-                        true
-                    }
-                }
-            }
-            _ => true,
+            } => true,
+            InputEvent::Gamepad { id, state } => self.pads.contains(&(*id, held(state))),
+            _ => false,
         }
+    }
+
+    fn matters(&mut self, event: &InputEvent) -> bool {
+        let matters = !self.moves(event);
+        if let InputEvent::Gamepad { id, state } = event {
+            match self.pads.iter_mut().find(|pad| pad.0 == *id) {
+                Some(pad) => pad.1 = held(state),
+                None => self.pads.push((*id, held(state))),
+            }
+        }
+        matters
     }
 
     /// The host has answered a question sent at this time. Only those from here
@@ -199,9 +252,19 @@ impl Outbox {
         !self.kept.is_empty()
     }
 
+    /// How long a packet waits before it is repeated. If it only holds movements,
+    /// the next ones should have had a chance to come first.
+    fn patience(&self) -> u64 {
+        if self.kept.iter().any(|k| k.matters) {
+            REPEAT_US
+        } else {
+            REPEAT_US.max(self.pace_us * 3 / 2)
+        }
+    }
+
     /// Whether it is time for the packet to be repeated.
     pub fn is_due(&self, now: u64) -> bool {
-        self.waits() && now >= self.sent_us + REPEAT_US
+        self.waits() && now >= self.sent_us + self.patience()
     }
 }
 
@@ -418,6 +481,54 @@ mod tests {
     }
 
     #[test]
+    fn with_a_pace_movements_go_together_and_keys_at_once() {
+        const PACE: u64 = 33_000;
+        let mut outbox = Outbox::default();
+        outbox.set_pace(PACE);
+        let step = || InputEvent::MouseMoveRel { dx: 1, dy: 0 };
+        // A mouse that moves a thousand times a second, and one key.
+        let (mut packets, mut moved, mut key_at) = (0, 0, None);
+        for ms in 0..990u64 {
+            let now = 1_000_000 + ms * 1000;
+            let mut new = vec![step()];
+            if ms == 510 {
+                new.push(InputEvent::key(4, true));
+            }
+            for events in outbox.collect(new.into_iter(), now) {
+                for event in &events {
+                    match event {
+                        InputEvent::MouseMoveRel { dx, .. } => moved += i32::from(*dx),
+                        _ => key_at = Some(ms),
+                    }
+                }
+                outbox.add(events);
+                outbox.packet(now);
+                packets += 1;
+            }
+            if outbox.is_due(now) {
+                outbox.packet(now);
+                packets += 1;
+                assert!((511..600).contains(&ms), "only the key is repeated: {ms}");
+            }
+            if ms % 20 == 0 && outbox.asks(now) {
+                outbox.answered(now);
+            }
+            assert!(outbox.rest(now).is_none_or(|us| us <= PACE * 3 / 2));
+        }
+        assert_eq!(key_at, Some(510));
+        assert!(moved > 950, "{moved}");
+        assert!((30..=40).contains(&packets), "{packets} packets");
+
+        // After a pause the first one does not wait, nor does any without a pace.
+        assert_eq!(outbox.collect(std::iter::once(step()), 9_000_000).len(), 1);
+        assert!(outbox
+            .collect(std::iter::once(step()), 9_001_000)
+            .is_empty());
+        outbox.set_pace(0);
+        assert_eq!(outbox.collect(std::iter::once(step()), 9_002_000).len(), 1);
+    }
+
+    #[test]
     fn a_click_knows_its_place() {
         let click = |down| InputEvent::MouseButton {
             btn: MouseButton::Left,
@@ -494,5 +605,49 @@ mod tests {
         // Nor may there be too many events in one.
         let many = super::batches((0..40).map(|k| InputEvent::key(k, true)));
         assert_eq!(many.iter().map(Vec::len).collect::<Vec<_>>(), [16, 16, 8]);
+    }
+
+    #[test]
+    fn paced_moves_coalesce_while_keys_go_at_once() {
+        let mut outbox = Outbox::default();
+        outbox.set_pace(8_000); // 125 Hz
+        let mut sent = 0u32;
+        let mut total_dx = 0i32;
+        // 500 Hz relative mouse stream for 200 ms (100 reports).
+        for i in 0..100u64 {
+            let now = 1_000_000 + i * 2_000;
+            for batch in
+                outbox.collect([InputEvent::MouseMoveRel { dx: 1, dy: 0 }].into_iter(), now)
+            {
+                sent += 1;
+                for e in batch {
+                    if let InputEvent::MouseMoveRel { dx, .. } = e {
+                        total_dx += i32::from(dx);
+                    }
+                }
+            }
+        }
+        // Flush any remaining pending move after pace elapses.
+        for batch in outbox.collect(std::iter::empty(), 1_300_000) {
+            sent += 1;
+            for e in batch {
+                if let InputEvent::MouseMoveRel { dx, .. } = e {
+                    total_dx += i32::from(dx);
+                }
+            }
+        }
+        assert_eq!(total_dx, 100, "no motion lost");
+        assert!(sent <= 27, "expected ~75% fewer packets, got {sent}/100");
+        // Buttons bypass pace immediately.
+        assert!(!outbox
+            .collect([InputEvent::key(4, true)].into_iter(), 1_301_000)
+            .is_empty());
+        assert!(outbox
+            .collect(
+                [InputEvent::MouseMoveRel { dx: 1, dy: 0 }].into_iter(),
+                1_302_000
+            )
+            .is_empty());
+        assert!(outbox.rest(1_302_000).is_some_and(|w| w <= 8_000));
     }
 }

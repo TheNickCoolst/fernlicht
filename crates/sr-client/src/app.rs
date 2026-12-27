@@ -13,15 +13,16 @@ use sr_viewer::{Knock, Quality, Session};
 
 const USAGE: &str = "usage: srclient --connect <ip:port> [--also ip:port] [--key secret]
                 [--codec h264|hevc|av1]
-                [--fps n] [--bitrate kbps] [--height px] [--sparing]
+                [--fps n] [--bitrate kbps] [--height px] [--level name]
                 [--take] [--fullscreen] [--seconds n] [--headless]
   --also       another address of the same host, for when the first one fails
   --key        the host's key (or env SR_KEY; else the one saved in the app)
   --codec      the best one the host may use (default: what this Mac can do)
   --fps, --bitrate, --height
                the picture to ask the host for (default: it chooses)
-  --sparing    leave the data rate to the host over a cable, too (default: ask for
-               more there, for a sharper picture)
+  --level      how much data to take: quality, balanced, saving, ultra or extreme
+               (default: as much as the network carries, tested all the time, and
+               little on the hotspot of a phone)
   --take       even if another client is connected: its session ends
   --headless   no window: receive for --seconds (default 10) and print counters
   Without --connect a list of hosts opens.
@@ -41,6 +42,8 @@ pub fn run() {
         }
     };
     journal::begin(!args.headless);
+    // The answer comes later, but in time for the first session.
+    gui::cost();
     let codec = match args.codec.as_str() {
         "" => media::best_codec(),
         name => sr_core::Codec::parse(name).unwrap_or_else(|| {
@@ -77,7 +80,7 @@ pub fn run() {
         height: args.height,
         fps: args.fps,
         bitrate_kbps: args.bitrate_kbps,
-        sparing: args.sparing,
+        level: args.level,
         own_pointer: false,
     };
     let duration = args.seconds.map(Duration::from_secs);

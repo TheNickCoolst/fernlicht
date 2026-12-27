@@ -10,8 +10,15 @@ use sr_fec::{Decoder, Encoder};
 /// Data fragments in a group at most: the work for each grows with it.
 const GROUP: usize = 48;
 /// One more parity fragment has to save this part of the groups for each
-/// fragment that the group has then: the picture gets coarser for it.
-const WORTH: f64 = 0.02;
+/// fragment that the group has then: the picture gets coarser for it. Where data is
+/// scarce that is more: now and then a picture may come late.
+fn worth(sparing: bool) -> f64 {
+    if sparing {
+        0.1
+    } else {
+        0.02
+    }
+}
 
 /// The number of groups that so many fragments are dealt to, one by one in
 /// turn, so that a few lost in a row are of different groups.
@@ -20,15 +27,16 @@ fn groups(fragments: usize) -> usize {
 }
 
 /// How many parity fragments are worth sending with a group of `data` fragments
-/// when `loss_permille` of a thousand packets get lost. What is beyond repair has
-/// to be asked for, and until then the picture stands still.
-fn parity_for(data: usize, loss_permille: u16) -> usize {
+/// when `loss_permille` of a thousand packets get lost, and whether to be `sparing`.
+/// What is beyond repair has to be asked for, and until then the picture stands
+/// still.
+fn parity_for(data: usize, loss_permille: u16, sparing: bool) -> usize {
     let loss = f64::from(loss_permille.min(500)) / 1000.0;
-    let worth = |parity: usize| {
+    let helps = |parity: usize| {
         let all = data + parity;
-        beyond_repair(all, parity, loss) * (all + 1) as f64 > WORTH
+        beyond_repair(all, parity, loss) * (all + 1) as f64 > worth(sparing)
     };
-    (0..data).find(|&parity| !worth(parity)).unwrap_or(data)
+    (0..data).find(|&parity| !helps(parity)).unwrap_or(data)
 }
 
 /// The probability that more than `parity` of `all` fragments get lost.
@@ -42,12 +50,15 @@ fn beyond_repair(all: usize, parity: usize, loss: f64) -> f64 {
     1.0 - at_most
 }
 
-/// The part of what goes out that is parity, for video of `kbps` with 60
-/// pictures a second.
-pub fn parity_share(kbps: u32, loss_permille: u16) -> f64 {
-    let fragments = (f64::from(kbps) / 8.0 / 60.0 / 1.15).ceil().max(1.0) as usize;
+/// The part of what goes out that is parity, for video of `kbps` with `fps`
+/// pictures a second. `sparing` as in [`TransportSender::be_sparing`].
+///
+/// [`TransportSender::be_sparing`]: crate::TransportSender::be_sparing
+pub fn parity_share(kbps: u32, fps: u32, loss_permille: u16, sparing: bool) -> f64 {
+    let kilobytes = f64::from(kbps) / 8.0 / f64::from(fps.max(1));
+    let fragments = (kilobytes / 1.15).ceil().max(1.0) as usize;
     let data = fragments.div_ceil(groups(fragments));
-    let parity = parity_for(data, loss_permille);
+    let parity = parity_for(data, loss_permille, sparing);
     parity as f64 / (data + parity) as f64
 }
 
@@ -77,7 +88,7 @@ impl Parity {
 }
 
 /// The parity for a frame that goes out in fragments of `room` bytes.
-pub(crate) fn encode(frame: &[u8], room: usize, loss_permille: u16) -> Vec<Parity> {
+pub(crate) fn encode(frame: &[u8], room: usize, loss_permille: u16, sparing: bool) -> Vec<Parity> {
     let fragments: Vec<&[u8]> = frame.chunks(room).collect();
     let groups = groups(fragments.len());
     let mut all = Vec::new();
@@ -88,7 +99,7 @@ pub(crate) fn encode(frame: &[u8], room: usize, loss_permille: u16) -> Vec<Parit
             .step_by(groups)
             .copied()
             .collect();
-        let rows = parity_for(data.len(), loss_permille);
+        let rows = parity_for(data.len(), loss_permille, sparing);
         let longest = data.iter().map(|d| d.len()).max().unwrap_or(0);
         let mut bytes = vec![vec![0; longest]; rows];
         let mut out: Vec<&mut [u8]> = bytes.iter_mut().map(Vec::as_mut_slice).collect();
@@ -161,7 +172,7 @@ mod tests {
     /// Lose the fragments `lost` of a frame of `len` bytes and repair it.
     fn survives(len: usize, loss_permille: u16, lost: &[usize], lost_parity: usize) -> bool {
         let frame: Vec<u8> = (0..len).map(|i| (i * 7 + i / 100) as u8).collect();
-        let parity = encode(&frame, ROOM, loss_permille);
+        let parity = encode(&frame, ROOM, loss_permille, false);
         let count = len.div_ceil(ROOM);
         let parity: Vec<Parity> = parity
             .iter()
@@ -187,7 +198,7 @@ mod tests {
     #[test]
     fn a_frame_survives_the_loss_of_some_fragments() {
         // 25 fragments, the last one short, and 5 of parity.
-        assert_eq!(encode(&[1; 2_430], ROOM, 30).len(), 5);
+        assert_eq!(encode(&[1; 2_430], ROOM, 30, false).len(), 5);
         for lost in [&[0][..], &[24], &[3, 4, 24], &[0, 1, 2, 3, 4]] {
             assert!(survives(2_430, 30, lost, 0), "{lost:?}");
         }
@@ -207,8 +218,8 @@ mod tests {
 
     #[test]
     fn without_loss_there_is_no_parity() {
-        assert!(encode(&[1; 5_000], ROOM, 0).is_empty());
-        assert_eq!(parity_share(3_000, 0), 0.0);
+        assert!(encode(&[1; 5_000], ROOM, 0, false).is_empty());
+        assert_eq!(parity_share(3_000, 60, 0, false), 0.0);
     }
 
     #[test]
@@ -226,23 +237,46 @@ mod tests {
         ];
         for (data, loss, parity) in known {
             assert_eq!(
-                parity_for(data, loss),
+                parity_for(data, loss, false),
                 parity,
                 "{data} fragments, {loss} of 1000 lost"
             );
         }
-        assert_eq!(parity_for(2, 1000), 2, "never more than twice as much");
-        assert_eq!(parity_share(3_000, 10), 1.0 / 7.0);
-        assert!(parity_share(15_000, 10) < 0.11);
+        assert_eq!(
+            parity_for(2, 1000, false),
+            2,
+            "never more than twice as much"
+        );
+        assert_eq!(parity_share(3_000, 60, 10, false), 1.0 / 7.0);
+        assert!(parity_share(15_000, 60, 10, false) < 0.11);
         // Hardly ever beyond repair, and the more it takes, the more so.
         for data in 1..=GROUP {
-            for loss in [1, 3, 10, 30, 100] {
-                let parity = parity_for(data, loss);
+            for (loss, sparing) in [1, 3, 10, 30, 100]
+                .iter()
+                .flat_map(|l| [(*l, false), (*l, true)])
+            {
+                let parity = parity_for(data, loss, sparing);
                 let left = beyond_repair(data + parity, parity, f64::from(loss) / 1000.0);
                 assert!(
-                    parity == data || left * (data + parity + 1) as f64 <= WORTH,
+                    parity == data || left * (data + parity + 1) as f64 <= worth(sparing),
                     "{data} {loss}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn where_data_is_scarce_few_losses_are_asked_for_instead() {
+        // Pictures of 600 kbit/s with 20 a second take four packets each, and one or two
+        // more with parity.
+        let share = |loss, sparing| parity_share(600, 20, loss, sparing);
+        assert_eq!((share(3, false), share(3, true)), (0.2, 0.0));
+        assert_eq!((share(20, false), share(20, true)), (1.0 / 3.0, 0.2));
+        // One picture in a hundred comes late for that.
+        assert!(beyond_repair(4, 0, 0.003) < 0.012);
+        for data in 1..=GROUP {
+            for loss in [1, 3, 10, 30, 100] {
+                assert!(parity_for(data, loss, true) <= parity_for(data, loss, false));
             }
         }
     }

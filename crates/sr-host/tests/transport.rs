@@ -6,13 +6,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use sr_core::{AudioCapturer, AudioConfig, AudioFrame, InputEvent, InputInjector, Result};
+use sr_core::{AudioCapturer, AudioConfig, AudioFrame, InputEvent, InputInjector, Level, Result};
 use sr_host::audio::spawn_audio;
 use sr_host::config::Config;
 use sr_host::session::{run_daemon_with, run_transport_session};
 use sr_host::stats::Stats;
 use sr_host::transport::{host_stages, host_transport_config, SharedTransport};
-use sr_proto::control::ControlMessage;
+use sr_proto::control::{ControlMessage, Thrift};
 use sr_proto::input::{InputBatch, InputPacket};
 use sr_transport::{AssembledFrame, Stages, Transport, TransportConfig, TransportEvent};
 
@@ -200,6 +200,157 @@ fn host_streams_over_udp_and_handles_input_and_control() {
     let result = host_thread.join().expect("host thread must not panic");
     assert!(result.is_ok(), "host session error: {:?}", result.err());
     client.shutdown();
+}
+
+/// The levels the host has told the client since the last call, within `timeout`
+/// or until it is `wanted`.
+fn wait_level(client: &Transport, timeout: Duration, wanted: Option<(Level, bool)>) -> Vec<Thrift> {
+    let mut told = Vec::new();
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        for ev in client.poll_events() {
+            if let TransportEvent::Control(data) = ev {
+                if let Ok(ControlMessage::Thrift(thrift)) = ControlMessage::decode(&data) {
+                    told.push(thrift);
+                }
+            }
+        }
+        let last = told.last().map(|t| (t.level, t.automatic));
+        if last.is_some() && last == wanted {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    told
+}
+
+#[test]
+fn a_client_that_asks_for_a_level_is_told_what_it_gets() {
+    let (host_addr, client_addr) = (free_port(), free_port());
+    let cfg = Config {
+        test_pattern: true,
+        pattern_width: 160,
+        pattern_height: 120,
+        pattern_fps: 60,
+        fps: 60,
+        audio: false,
+        log_level: log::LevelFilter::Warn,
+        ..Config::default()
+    };
+    sr_host::logger::init(cfg.log_level);
+    let host = Transport::bind(
+        host_addr,
+        client_addr,
+        host_transport_config(&cfg),
+        host_stages(&cfg),
+        None,
+    )
+    .unwrap();
+    let mut client = Transport::bind(
+        client_addr,
+        host_addr,
+        TransportConfig::default(),
+        Stages::with_bitrate(4000),
+        None,
+    )
+    .unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_host = Arc::clone(&stop);
+    let session = std::thread::spawn(move || {
+        run_transport_session(host, Box::new(TestInjector::default()), &cfg, &stop_host)
+    });
+
+    // Older clients would not know what to do with it.
+    wait_video(&client, Duration::from_secs(10), |f| f.keyframe).expect("video");
+    let told = wait_level(&client, Duration::from_millis(300), None);
+    assert!(told.is_empty(), "{told:?}");
+
+    let ask = |client: &mut Transport, number, level, automatic| {
+        let mut buf = [0u8; 64];
+        let wish = ControlMessage::Thrift(Thrift {
+            number,
+            level,
+            automatic,
+        });
+        let n = wish.encode(&mut buf).unwrap();
+        client.sender().send_control(0, &buf[..n]).unwrap();
+    };
+    ask(&mut client, 1, Level::Ultra, true);
+    let ultra = (Level::Ultra, true);
+    let told = wait_level(&client, Duration::from_secs(2), Some(ultra));
+    assert_eq!(told.last().map(|t| (t.level, t.automatic)), Some(ultra));
+
+    ask(&mut client, 2, Level::Extreme, false);
+    // One that was overtaken on the way counts no more.
+    ask(&mut client, 1, Level::Quality, false);
+    let extreme = (Level::Extreme, false);
+    let told = wait_level(&client, Duration::from_secs(2), Some(extreme));
+    let last = told.last().copied().expect("an answer");
+    assert_eq!((last.level, last.automatic), extreme);
+    // It is told once more, as messages can overtake each other, and then no more.
+    let told = wait_level(&client, Duration::from_millis(2_500), None);
+    assert!((1..=2).contains(&told.len()), "{told:?}");
+    assert!(told.iter().all(|t| t.level == Level::Extreme));
+    assert!(told
+        .iter()
+        .all(|t| t.number.wrapping_sub(last.number) < 100));
+
+    stop.store(true, Ordering::SeqCst);
+    assert!(session.join().unwrap().is_ok());
+    client.shutdown();
+}
+
+#[test]
+fn ping_replies_keep_an_idle_viewer_connected() {
+    let (host_addr, client_addr) = (free_port(), free_port());
+    let cfg = Config {
+        test_pattern: true,
+        pattern_width: 160,
+        pattern_height: 120,
+        pattern_fps: 10,
+        audio: false,
+        ..Config::default()
+    };
+    let host = Transport::bind(
+        host_addr,
+        client_addr,
+        host_transport_config(&cfg),
+        host_stages(&cfg),
+        None,
+    )
+    .unwrap();
+    let client = Transport::bind(
+        client_addr,
+        host_addr,
+        TransportConfig::default(),
+        Stages::with_bitrate(cfg.bitrate_kbps),
+        None,
+    )
+    .unwrap();
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let session = scope
+            .spawn(|| run_transport_session(host, Box::<TestInjector>::default(), &cfg, &stop));
+        // The receive thread answers pings, but no input or control events
+        // reach the host for longer than its six-second silence timeout.
+        let start = Instant::now();
+        let frame = wait_video(&client, Duration::from_secs(8), |_| {
+            start.elapsed() >= Duration::from_secs(7)
+        });
+        // Keep the UDP port open but stop answering. The host should now
+        // release the session without a goodbye or a port-unreachable error.
+        client.shutdown();
+        let _silent = UdpSocket::bind(client_addr).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !session.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let timed_out = session.is_finished();
+        stop.store(true, Ordering::SeqCst);
+        session.join().unwrap().unwrap();
+        assert!(frame.is_some(), "host dropped a responsive viewer");
+        assert!(timed_out, "host kept a silent viewer connected");
+    });
 }
 
 #[test]
@@ -433,4 +584,58 @@ fn host_audio_reaches_client_as_opus_over_udp() {
     assert!(bytes > 0);
     shared.shutdown();
     client_transport.shutdown();
+}
+
+#[test]
+fn sound_comes_in_long_packets_where_data_is_precious() {
+    let (host_addr, client_addr) = (free_port(), free_port());
+    let bind = |from, to| {
+        Transport::bind(
+            from,
+            to,
+            TransportConfig::default(),
+            Stages::with_bitrate(4000),
+            None,
+        )
+        .unwrap()
+    };
+    let shared = SharedTransport::new(bind(host_addr, client_addr));
+    let client = bind(client_addr, host_addr);
+    shared.bound_sound(32, 40);
+    assert_eq!(shared.sound_kbps(128), 32);
+    let acfg = AudioConfig::default();
+    let stats = Arc::new(Stats::new());
+    // The last three chunks are not enough for another packet.
+    let handle = spawn_audio(
+        Box::new(ToneCapturer {
+            left: 11,
+            cfg: acfg.clone(),
+        }),
+        sr_audio::OpusEncoder::new(&acfg, 128_000).unwrap(),
+        shared.clone(),
+        acfg.clone(),
+        Arc::clone(&stats),
+    )
+    .unwrap();
+    let mut decoder = sr_audio::OpusDecoder::new(&acfg).unwrap();
+    let mut heard = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && heard.len() < 2 {
+        for ev in client.poll_events() {
+            if let TransportEvent::Audio { data, .. } = ev {
+                heard.push((decoder.decode(&data).unwrap().frames(), data.len()));
+            }
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    std::thread::sleep(Duration::from_millis(50));
+    handle.stop();
+    assert_eq!(heard.len(), 2);
+    for (frames, bytes) in heard {
+        assert_eq!(frames, 40 * 48);
+        assert!(bytes <= 240, "{bytes} bytes are more than 32 kbit/s");
+    }
+    assert_eq!(stats.audio_counts().0, 2);
+    shared.shutdown();
+    client.shutdown();
 }

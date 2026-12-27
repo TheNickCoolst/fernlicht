@@ -157,6 +157,149 @@ impl Header {
     }
 }
 
+/// Compact steady-state header size (saves 24 bytes / 75% vs [`HEADER_LEN`]).
+pub const COMPACT_HEADER_LEN: usize = 8;
+/// Magic byte distinguishing an 8-byte [`CompactHeader`] from [`Header`].
+pub const COMPACT_MAGIC: u8 = 0x54;
+
+/// Compact 8-byte datagram header for steady-state packets (single-packet
+/// audio, input, ACK, ping/pong, or small video frames) once both peers agree
+/// on compact framing. Full 32-bit `seq`/`frame_id` are reconstructed via
+/// wrapping 16-bit deltas from the receiver's last seen value.
+///
+/// Layout (little endian, 8 bytes):
+/// ```text
+/// 0      magic 0x54
+/// 1      kind (low 4 bits) | flags (high 4 bits)
+/// 2..4   seq_lo      (low 16 bits of datagram seq)
+/// 4..6   frame_lo    (low 16 bits of frame_id / audio seq / input seq)
+/// 6..8   payload_len (exact payload bytes after header, before AEAD tag)
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CompactHeader {
+    /// Packet kind (values 1..=12 fit in 4 bits).
+    pub kind: Kind,
+    /// Low 4 flag bits (`FLAG_KEYFRAME | FLAG_LAST | FLAG_VIDEO_ID`).
+    pub flags: u8,
+    /// Low 16 bits of datagram sequence number.
+    pub seq_lo: u16,
+    /// Low 16 bits of frame/channel sequence number.
+    pub frame_lo: u16,
+    /// Payload length in bytes (after header, before AEAD tag).
+    pub payload_len: u16,
+}
+
+impl CompactHeader {
+    /// Convert a full [`Header`] when it needs no fragmentation, `pts_us`, or `aux`.
+    pub fn from_header(h: &Header) -> Option<Self> {
+        let kind_bits = h.kind as u8;
+        if kind_bits > 0x0F || (h.flags & 0xF0) != 0 {
+            return None;
+        }
+        if h.frag_index != 0 || h.frag_count > 1 || h.pts_us != 0 || h.aux != 0 {
+            return None;
+        }
+        Some(CompactHeader {
+            kind: h.kind,
+            flags: h.flags,
+            seq_lo: h.seq as u16,
+            frame_lo: h.frame_id as u16,
+            payload_len: h.payload_len,
+        })
+    }
+
+    /// Encode into `out`, returning [`COMPACT_HEADER_LEN`].
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let kind_bits = self.kind as u8;
+        if out.len() < COMPACT_HEADER_LEN || kind_bits > 0x0F || (self.flags & 0xF0) != 0 {
+            return None;
+        }
+        out[0] = COMPACT_MAGIC;
+        out[1] = (kind_bits & 0x0F) | ((self.flags & 0x0F) << 4);
+        out[2..4].copy_from_slice(&self.seq_lo.to_le_bytes());
+        out[4..6].copy_from_slice(&self.frame_lo.to_le_bytes());
+        out[6..8].copy_from_slice(&self.payload_len.to_le_bytes());
+        Some(COMPACT_HEADER_LEN)
+    }
+
+    /// Decode from the start of `buf`.
+    pub fn decode(buf: &[u8]) -> Option<Self> {
+        if buf.len() < COMPACT_HEADER_LEN || buf[0] != COMPACT_MAGIC {
+            return None;
+        }
+        let kind = Kind::from_u8(buf[1] & 0x0F)?;
+        let flags = buf[1] >> 4;
+        let seq_lo = u16::from_le_bytes([buf[2], buf[3]]);
+        let frame_lo = u16::from_le_bytes([buf[4], buf[5]]);
+        let payload_len = u16::from_le_bytes([buf[6], buf[7]]);
+        Some(CompactHeader {
+            kind,
+            flags,
+            seq_lo,
+            frame_lo,
+            payload_len,
+        })
+    }
+
+    /// Expand back to a full [`Header`] using the receiver's last seen 32-bit
+    /// `last_seq` and `last_frame_id` for wrapping upper-bit recovery.
+    pub fn expand(&self, last_seq: u32, last_frame_id: u32) -> Header {
+        Header {
+            kind: self.kind,
+            flags: self.flags,
+            seq: unwrap_u16(last_seq, self.seq_lo),
+            frame_id: unwrap_u16(last_frame_id, self.frame_lo),
+            pts_us: 0,
+            frag_index: 0,
+            frag_count: 1,
+            payload_len: self.payload_len,
+            aux: 0,
+        }
+    }
+}
+
+/// Recover the nearest 32-bit value whose low 16 bits match `lo` relative to `reference`.
+#[inline]
+fn unwrap_u16(reference: u32, lo: u16) -> u32 {
+    let delta = lo.wrapping_sub(reference as u16) as i16;
+    reference.wrapping_add(i32::from(delta) as u32)
+}
+
+#[cfg(test)]
+mod compact_tests {
+    use super::*;
+
+    #[test]
+    fn compact_header_roundtrips_and_saves_24_bytes() {
+        assert_eq!(HEADER_LEN - COMPACT_HEADER_LEN, 24);
+        let h = Header {
+            kind: Kind::Audio,
+            flags: FLAG_LAST,
+            seq: 0x1234_5678,
+            frame_id: 0x0001_FFFF,
+            frag_count: 1,
+            payload_len: 160,
+            ..Header::default()
+        };
+        let c = CompactHeader::from_header(&h).unwrap();
+        let mut buf = [0u8; COMPACT_HEADER_LEN];
+        assert_eq!(c.encode(&mut buf), Some(COMPACT_HEADER_LEN));
+        let decoded = CompactHeader::decode(&buf).unwrap();
+        assert_eq!(decoded, c);
+        assert_eq!(decoded.expand(0x1234_5670, 0x0001_FFFA), h);
+        // Reject full header magic, short buffers, and fragmented/timestamped headers.
+        let mut full = [0u8; HEADER_LEN];
+        h.encode(&mut full);
+        assert!(CompactHeader::decode(&full).is_none());
+        assert!(CompactHeader::decode(&buf[..COMPACT_HEADER_LEN - 1]).is_none());
+        assert!(CompactHeader::from_header(&Header { frag_count: 2, ..h }).is_none());
+        assert!(CompactHeader::from_header(&Header { pts_us: 42, ..h }).is_none());
+        // Wrap-around across u16 boundary.
+        assert_eq!(unwrap_u16(0x0000_FFFF, 0x0002), 0x0001_0002);
+        assert_eq!(unwrap_u16(0x0001_0002, 0xFFFF), 0x0000_FFFF);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -40,8 +40,17 @@ final class Native {
     /** Whether what connect() or run() just reported may be over in a moment. */
     static native boolean lost();
 
-    /** The wanted picture, 0 where the PC may choose. Also changes a running session. */
+    /**
+     * The wanted picture, 0 where the PC may choose. Below that, mbit is a level of how much data
+     * to take. Also changes a running session.
+     */
     static native void quality(int height, int fps, int mbit);
+
+    /**
+     * What the data costs that this device takes: 0 nothing, 1 there is only so much of it, 2 the
+     * user wants to save it. Also changes a running session.
+     */
+    static native void cost(int cost);
 
     /**
      * The best video format this device decodes: 0 H.264, 1 HEVC, 2 AV1. Also changes a running
