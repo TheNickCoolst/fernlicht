@@ -24,7 +24,7 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
     <key>LSSupportsGameMode</key><true/>
     <key>GCSupportsGameMode</key><true/>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>0.9.2</string>
+    <key>CFBundleShortVersionString</key><string>0.9.3</string>
     <key>LSMinimumSystemVersion</key><string>14.0</string>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSLocalNetworkUsageDescription</key><string>Fernlicht verbindet sich mit deinem PC im lokalen Netzwerk.</string>

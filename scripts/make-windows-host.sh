@@ -53,13 +53,18 @@ läuft. Mehr Bilder pro Sekunde, als der Monitor am PC anzeigt, gibt es nicht. R
 das Netz einmal nicht, wird das Bild von selbst gröber, damit es flüssig bleibt, und
 danach wieder schärfer.
 
-Beim Datenverbrauch gibt es fünf Stufen:
+Beim Datenverbrauch gibt es fünf Stufen und einen VPN-Sparmodus.
 
     Qualität         Schärfere Bewegung, mehr Daten
     Ausgewogen       Die Mitte
     Sparsam          Weniger Daten, bewegte Details werden weicher
     Ultrasparsam     Für unterwegs: höchstens 30 Bilder pro Sekunde, gröber
-    Extrem sparsam   So wenig wie möglich: höchstens 20 Bilder, deutlich gröber
+    Extrem sparsam   Höchstens 20 Bilder pro Sekunde, deutlich gröber
+    VPN-Sparmodus    Bis 360p bei 8 Bildern pro Sekunde, langsamere Mausbewegungen
+
+Für den Alltag über VPN empfiehlt sich "Automatisch". Erkennt die App eine
+langsame Verbindung mit hoher Latenz, begrenzt sie das Bild auf bis zu 720p
+bei 24 Bildern pro Sekunde. Den VPN-Sparmodus wählt man bei Bedarf selbst.
 
 Steht der Datenverbrauch in der App auf "Automatisch", muss man nichts tun. Der Host
 prüft laufend, was die Verbindung schafft, und wechselt selbst die Stufe, ohne dass

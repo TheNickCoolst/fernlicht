@@ -104,7 +104,8 @@ pub fn ffmpeg_video(config: &Config) -> Result<Option<Ffmpeg>> {
         },
     };
     let size = capture_size(config);
-    let scaled = config.size.is_some() && display_size(config).is_some_and(|d| d != size);
+    // Keep an explicit client bound even if display enumeration failed.
+    let scaled = config.size.is_some() && display_size(config) != Some(size);
     let rate = DataRate {
         kbps: config.bitrate_kbps,
         spend: config.bitrate_chosen,

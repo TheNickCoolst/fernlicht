@@ -61,6 +61,7 @@ static NSString *sr_level(NSInteger number) {
         case -2: return @"Ultrasparsam";
         case -3: return @"Extrem sparsam";
         case -4: return @"Ausgewogen";
+        case -6: return @"VPN-Sparmodus (bis 360p, 8 Hz)";
         default: return @"Qualität";
     }
 }
@@ -384,7 +385,7 @@ static CATextLayer *sr_text_layer(CGFloat size) {
           values:@[ @1440, @1080, @720 ] in:menu];
     [self number:@"Datenverbrauch" key:@"mbit"
        automatic:@"Automatisch (passt sich der Verbindung an)" unit:@" Mbit/s"
-          values:@[ @-5, @-4, @-1, @-2, @-3, @0, @5, @10, @20, @40, @80, @150 ] in:menu];
+          values:@[ @-5, @-4, @-1, @-2, @-3, @-6, @0, @5, @10, @20, @40, @80, @150 ] in:menu];
     [self number:@"Ton lauter" key:@"boost" automatic:@"Normal" unit:@"-fach"
           values:@[ @2, @4, @8 ] in:menu];
     [self item:@"Mehr Bums (kräftiger Bass)" action:@selector(toggleChoice:) key:@"bass" in:menu];

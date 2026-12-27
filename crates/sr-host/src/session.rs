@@ -439,6 +439,11 @@ fn worth_a_restart(kbps: u32, next: u32, most: u32, running: Duration) -> bool {
     if next < kbps {
         return next < kbps / 10 * 8;
     }
+    // Stock FFmpeg cannot lift a temporary queue-draining rate in place.
+    // Recover sooner only for a large increase within the cautious budget.
+    if next <= CAREFUL_KBPS && next >= kbps.saturating_mul(2) {
+        return running >= SETTLE_TIME;
+    }
     running >= STAY_TIME && (next >= kbps / 2 * 3 || next == most)
 }
 
@@ -734,6 +739,9 @@ fn left_for_video(network: &Network, fps: u32, level: Option<Level>) -> u32 {
 /// Reduce sound and packet headers as soon as the path is narrow, even while
 /// the video level is still settling. Older clients need 10 ms packets.
 fn sound_budget(level: Level, long_packets: bool, limit_kbps: u32) -> (u32, u8) {
+    if long_packets && (1..=64).contains(&limit_kbps) {
+        return (12, 60);
+    }
     let level = if (1..=2_000).contains(&limit_kbps) {
         level.max(Level::Ultra)
     } else {
@@ -1500,6 +1508,10 @@ mod tests {
         assert!(worth_a_restart(6_000, 9_000, 15_000, old));
         assert!(!worth_a_restart(6_000, 7_000, 15_000, old));
         assert!(worth_a_restart(13_000, 15_000, 15_000, old));
+        assert!(!worth_a_restart(280, 1_300, 3_000, new));
+        assert!(worth_a_restart(280, 1_300, 3_000, SETTLE_TIME));
+        assert!(!worth_a_restart(900, 1_300, 3_000, SETTLE_TIME));
+        assert!(!worth_a_restart(280, 3_000, 3_000, SETTLE_TIME));
     }
 
     #[test]
@@ -1552,6 +1564,8 @@ mod tests {
         assert_eq!(sound_budget(Level::Balanced, true, 1_500), (64, 20));
         assert_eq!(sound_budget(Level::Quality, false, 2_000), (64, 10));
         assert_eq!(sound_budget(Level::Extreme, true, 800), (32, 40));
+        assert_eq!(sound_budget(Level::Balanced, true, 32), (12, 60));
+        assert_eq!(sound_budget(Level::Balanced, false, 32), (64, 10));
         assert_eq!(sound_budget(Level::Balanced, true, 0), (512, 10));
         assert_eq!(sound_budget(Level::Saving, true, 4_000), (96, 20));
     }

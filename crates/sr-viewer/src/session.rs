@@ -22,6 +22,12 @@ use sr_transport::{
 /// Pace movement at 125 Hz until the host reports its level.
 const DEFAULT_INPUT_PACE_US: u64 = 8_000;
 
+/// Video including repairs. Leave room for audio, tunnel headers and bursts
+/// on a 2 Mbit/s link. The congestion controller can still ask for less.
+const NARROW_KBPS: f64 = 1_300.0;
+/// The much tighter budget is only for the explicit VPN saver menu item.
+const SAVER_KBPS: f64 = 24.0;
+
 /// How long to wait for the host before giving up.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 /// Silence after which a running session counts as lost. The host answers
@@ -60,6 +66,8 @@ pub struct Quality {
     /// Without a level that is found out all the time: as much as the network
     /// carries and [`Remote::set_cost`] allows.
     pub level: Option<Level>,
+    /// Explicit VPN saver, independent of automatic link detection.
+    pub vpn: bool,
     /// This side draws the mouse pointer, so that it follows the mouse at once. The
     /// host leaves it out of the picture, if it knows how to.
     pub own_pointer: bool,
@@ -77,11 +85,78 @@ impl Quality {
                 // It was the only one once, and people have chosen it.
                 -1 => Some(Level::Saving),
                 -2 => Some(Level::Ultra),
-                -3 => Some(Level::Extreme),
+                -3 | -6 => Some(Level::Extreme),
                 -4 => Some(Level::Balanced),
                 ..=-5 => Some(Level::Quality),
             },
+            vpn: number == -6,
             ..self
+        }
+    }
+
+    fn automatic(self) -> bool {
+        !self.vpn && self.bitrate_kbps == 0 && self.level.is_none()
+    }
+
+    /// Keep the user's original size and rate intact for the return trip.
+    fn on_line(self, narrow: bool) -> (Quality, Option<f64>) {
+        let (width, height, fps, ceiling) = if self.vpn {
+            (640, 360, 8, SAVER_KBPS)
+        } else if narrow && self.automatic() {
+            (1280, 720, 24, NARROW_KBPS)
+        } else {
+            return (self, None);
+        };
+        let wish = Quality {
+            width: if self.width == 0 {
+                width
+            } else {
+                self.width.min(width)
+            },
+            height: if self.height == 0 {
+                height
+            } else {
+                self.height.min(height)
+            },
+            fps: if self.fps == 0 {
+                fps
+            } else {
+                self.fps.min(fps)
+            },
+            ..self
+        };
+        (wish, Some(ceiling))
+    }
+}
+
+/// A long round trip alone says nothing about capacity. Use packet spacing
+/// within pictures, independent of how little video we have asked for.
+#[derive(Default)]
+struct NarrowLink {
+    active: bool,
+    since_us: Option<u64>,
+}
+
+impl NarrowLink {
+    fn observe(&mut self, now: u64, rtt: u64, speed: Option<f64>) {
+        if rtt < SLOW_FEEDBACK_US {
+            *self = Self::default();
+            return;
+        }
+        // Avoid restarting capture for a single delayed frame or when the
+        // estimate hovers near the threshold. Quiet pictures are no evidence.
+        let change = speed.is_some_and(|kbps| {
+            if self.active {
+                kbps >= 4_000.0
+            } else {
+                kbps <= 2_500.0
+            }
+        });
+        if !change {
+            self.since_us = None;
+        } else if now - *self.since_us.get_or_insert(now) >= 500_000 {
+            self.active = !self.active;
+            self.since_us = None;
         }
     }
 }
@@ -263,6 +338,7 @@ pub struct Session {
     outbox: Outbox,
     desk: Arc<Mutex<Desk>>,
     line: Line,
+    narrow: NarrowLink,
     /// A first estimate for the startup limit, before any pings have returned.
     handshake_us: u64,
     /// Whether the host answered as quickly as over a cable.
@@ -374,6 +450,7 @@ impl Session {
                 ..Desk::default()
             })),
             line: Line::default(),
+            narrow: NarrowLink::default(),
             handshake_us,
             quick,
             near: quick,
@@ -417,11 +494,14 @@ impl Session {
             if !std::mem::take(&mut desk.changed) {
                 return;
             }
-            (desk.wish, desk.codec, desk.cost)
+            (
+                desk.wish.on_line(self.narrow.active).0,
+                desk.codec,
+                desk.cost,
+            )
         };
         let cost = if self.near { Cost::Nothing } else { cost };
-        let any = wish.bitrate_kbps == 0 && wish.level.is_none();
-        let fine = self.quick && any && cost == Cost::Nothing;
+        let fine = self.quick && wish.automatic() && !self.narrow.active && cost == Cost::Nothing;
         self.fine = fine.then(|| fine::kbps(wish.fps));
         let bitrate_kbps = self.fine.unwrap_or(wish.bitrate_kbps);
         log::info!(
@@ -479,6 +559,7 @@ impl Session {
 
     /// Look at how the packets came in and tell the host what that means.
     fn watch_line(&mut self) {
+        let was_narrow = self.narrow.active;
         let mut since = 0;
         if let Some(m) = self.transport.take_move() {
             let ms = |us: u64| us as f64 / 1000.0;
@@ -490,6 +571,7 @@ impl Session {
                 ms(m.silent_us)
             );
             self.line.new_way(m.rtt_us);
+            self.narrow = NarrowLink::default();
             since = m.at_us;
             self.moved = Some(Instant::now());
             self.strayed = true;
@@ -506,18 +588,27 @@ impl Session {
         if !self.strayed && self.transport.answered_us() == 0 {
             rtt = rtt.max(self.handshake_us);
         }
-        let (most, wish, cost) = {
-            let desk = lock(&self.desk);
+        let speed = self.line.speed_kbps(now);
+        self.narrow
+            .observe(now, rtt, speed.or_else(|| self.line.queued_kbps(now)));
+        let (most, wish, cost, cap) = {
+            let mut desk = lock(&self.desk);
+            desk.changed |= was_narrow != self.narrow.active && desk.wish.automatic();
+            let (wish, cap) = desk.wish.on_line(self.narrow.active);
             let level = desk.health.level.map(|l| l.0);
             let waiting = level.is_none() && self.fine.is_none() && desk.wish.bitrate_kbps == 0;
-            let pace = input_pace(level, rtt);
+            let pace = if wish.vpn {
+                100_000
+            } else {
+                input_pace(level, rtt)
+            };
             self.outbox.set_pace(if waiting {
                 pace.max(DEFAULT_INPUT_PACE_US)
             } else {
                 pace
             });
             let sent = desk.health.sent;
-            (sent.map_or(0, |s| s.bitrate_kbps), desk.wish, desk.cost)
+            (sent.map_or(0, |s| s.bitrate_kbps), wish, desk.cost, cap)
         };
         let best = if self.near { Cost::Nothing } else { cost }.best();
         self.line.begin_with(match wish.bitrate_kbps {
@@ -537,10 +628,11 @@ impl Session {
                 lock(&self.desk).changed = true;
             }
         }
-        let (speed, before) = (self.line.speed_kbps(now), self.line.ceiling());
-        let ceiling = self
-            .fine
-            .and_then(|asked| fine::ceiling(asked, quick, speed, before));
+        let before = self.line.ceiling();
+        let ceiling = cap.or_else(|| {
+            self.fine
+                .and_then(|asked| fine::ceiling(asked, quick, speed, before))
+        });
         if ceiling != before {
             log::info!("no more than {ceiling:.0?} kbit/s, pictures come in at {speed:.0?} kbit/s");
             self.line.keep_below(ceiling);
@@ -845,6 +937,60 @@ mod tests {
         // From a newer version of the app, or nonsense.
         assert_eq!(taken(i32::MIN), (0, Some(Level::Quality)));
         assert_eq!(taken(i32::MAX), (200_000, None));
+    }
+
+    #[test]
+    fn a_slow_round_trip_needs_capacity_evidence_before_resizing() {
+        let mut link = NarrowLink::default();
+        let mut observe = |now, speed| {
+            link.observe(now, 100_000, speed);
+            link.active
+        };
+        assert!(!observe(0, Some(20_000.0)));
+        assert!(!observe(600_000, Some(2_000.0)));
+        assert!(!observe(750_000, None));
+        assert!(!observe(1_200_000, Some(2_000.0)));
+        assert!(observe(1_700_000, Some(2_000.0)));
+        assert!(observe(2_400_000, Some(3_000.0)));
+        assert!(observe(3_000_000, None));
+        assert!(observe(3_500_000, Some(8_000.0)));
+        assert!(!observe(4_000_000, Some(8_000.0)));
+    }
+
+    #[test]
+    fn a_narrow_line_keeps_manual_choices_and_never_enlarges_the_picture() {
+        let original = Quality {
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            own_pointer: true,
+            ..Quality::default()
+        };
+        let (limited, cap) = original.on_line(true);
+        assert_eq!(
+            (limited.width, limited.height, limited.fps),
+            (1280, 720, 24)
+        );
+        assert!(limited.automatic() && limited.own_pointer);
+        assert_eq!(cap, Some(NARROW_KBPS));
+        assert_eq!(original.on_line(false), (original, None));
+        let small = Quality {
+            width: 800,
+            height: 450,
+            fps: 15,
+            ..original
+        };
+        assert_eq!(small.on_line(true).0, small);
+        for choice in [-5, -4, -3, -2, -1, 5] {
+            let manual = original.taking(choice);
+            assert_eq!(manual.on_line(true), (manual, None));
+        }
+        let saver = original.taking(-6);
+        let (low, cap) = saver.on_line(false);
+        assert_eq!((low.width, low.height, low.fps), (640, 360, 8));
+        assert_eq!(cap, Some(SAVER_KBPS));
+        assert_eq!(saver.on_line(true), (low, cap));
+        assert_eq!(saver.taking(0), original);
     }
 
     #[test]

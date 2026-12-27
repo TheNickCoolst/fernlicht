@@ -81,7 +81,7 @@ pub fn run() {
         fps: args.fps,
         bitrate_kbps: args.bitrate_kbps,
         level: args.level,
-        own_pointer: false,
+        ..Quality::default()
     };
     let duration = args.seconds.map(Duration::from_secs);
 

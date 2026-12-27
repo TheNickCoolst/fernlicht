@@ -21,7 +21,7 @@ final class StreamMenu {
     /** 0 leaves the choice to the PC. */
     private static final int[] HEIGHTS = {0, 1440, 1080, 720};
     /** Mbit/s, or below 0 one of the levels, as in Quality::taking of sr-viewer. */
-    private static final int[] DATA = {0, -5, -4, -1, -2, -3, 5, 10, 20, 40, 80};
+    private static final int[] DATA = {0, -5, -4, -1, -2, -3, -6, 5, 10, 20, 40, 80};
     private static final int[] RATES = {30, 60, 90, 120};
     /** Video formats, each better than the one before for the same data. */
     private static final String[] FORMATS = {"video/avc", "video/hevc", "video/av01"};
@@ -192,6 +192,7 @@ final class StreamMenu {
             case -2: return "Ultrasparsam";
             case -3: return "Extrem sparsam";
             case -4: return "Ausgewogen";
+            case -6: return "VPN-Sparmodus (bis 360p, 8 Hz)";
             default: return "Qualität";
         }
     }

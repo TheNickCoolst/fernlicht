@@ -828,6 +828,14 @@ impl Line {
         self.speed(now).map(|s| s.usual)
     }
 
+    /// When a full queue forced smaller pictures, they may now fit in a
+    /// single packet. We still know what got through while the queue was full.
+    pub(crate) fn queued_kbps(&self, now: u64) -> Option<f64> {
+        self.trouble
+            .filter(|(at, t)| now - at <= OLDEST_US && t.late_us >= EMPTY_US && t.carries > 0.0)
+            .map(|(_, t)| t.carries)
+    }
+
     /// How fast the packets of each picture came in, if there were enough to tell
     /// and that was not wrong lately.
     fn speed(&self, now: u64) -> Option<Speed> {

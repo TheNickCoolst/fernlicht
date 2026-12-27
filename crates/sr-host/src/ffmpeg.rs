@@ -336,7 +336,8 @@ impl DataRate {
         };
         let kbps = u64::from(self.kbps) * percent * u64::from(self.paced(fps));
         DataRate {
-            kbps: (kbps / 100 / u64::from(fps.max(1))).max(300) as u32,
+            // The usual floor must not raise a smaller network budget.
+            kbps: (kbps / 100 / u64::from(fps.max(1))).max(u64::from(self.kbps.min(300))) as u32,
             ..self
         }
     }
@@ -2203,6 +2204,7 @@ mod tests {
         assert_eq!(rate(400).buffer_kbit(2), 200);
         assert_eq!(rate(3_000).buffer_kbit(60), 500);
         assert_eq!(rate(18_000).buffer_kbit(60), 1_800);
+        assert_eq!(rate(160).at_level(15).kbps, 160);
     }
 
     #[test]
